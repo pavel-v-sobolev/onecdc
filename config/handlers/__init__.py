@@ -10,14 +10,11 @@
 
 from importlib import import_module
 
-from .orders_by_customer import OrdersByCustomer
-
-__all__ = ["OrdersByCustomer", "ZakazyKlientov", "ZakazyKlientovGrouped",
+__all__ = ["ZakazyKlientov", "ZakazyKlientovGrouped",
            "ZakazyKlientovClickHouse", "ZakazyKlientovGroupedClickHouse"]
 
 
 def __getattr__(name):
-    # Импорт автономной dbmerge-витрины не должен загружать старые onecdc handlers.
     modules = {
         "ZakazyKlientov": "zakazy_klientov",
         "ZakazyKlientovGrouped": "zakazy_klientov_grouped",

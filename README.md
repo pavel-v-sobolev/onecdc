@@ -24,11 +24,11 @@ It uses the standard OData interface and exchange plans to read changes and upda
 
 1. Основной класс библиотеки — `Replicator`. Он циклически читает изменения из 1С через OData и план обмена, записывает их в PostgreSQL и подтверждает приём пакета после сохранения поддерживаемых объектов.
 2. Для каждого регистра, справочника, документа и каждой табличной части создаётся отдельная таблица. Структура следует метаданным OData, а имена таблиц и колонок транслитерируются.
-3. К загруженным таблицам можно обращаться напрямую или строить над ними витрины. Обработчики (handlers) запускают ваш Python-код при изменении данных. Например, обработчик может обновлять витрину по представлению (view), пересчитывая только затронутые записи. Готовые примеры приведены ниже.
+3. К загруженным таблицам можно обращаться напрямую или строить над ними витрины. Обработчики (handlers) запускают ваш Python-код при изменении данных. Например, обработчик может обновлять витрину из SQL-запроса, пересчитывая только затронутые записи. Готовые примеры приведены ниже.
 
 Новые витрины на `dbmerge.MartHandler` и дополнительный журнал `MergeTracker` имеют
 статус **beta**. Это отдельный API, старые `Handler`/`HandlerLoop` не заменяются.
-Витрины и их раннеры работают непосредственно на dbmerge >= 2.5.0, без onecdc;
+Витрины и их раннеры работают непосредственно на dbmerge >= 2.7.0, без onecdc;
 onecdc передаёт в общий журнал изменения реплицируемых источников.
 Настройка, ограничения и примеры — в [MARTS.md](MARTS.md).
 
@@ -52,6 +52,8 @@ pip install "onecdc[postgres]"
 Целевая СУБД — **PostgreSQL**. Для записи используется библиотека
 [dbmerge](https://github.com/pavel-v-sobolev/dbmerge). OneCDC создаёт схемы, таблицы и колонки
 автоматически; пользователю БД нужны соответствующие права. Требуется Python 3.10 или новее.
+Минимальная версия `dbmerge` — 2.7.0; `uv.lock` фиксирует зависимости для тестов из репозитория,
+а установка через `pip` и сборка Docker-образа из PyPI разрешают их заново.
 
 ### Требования к ресурсам
 
@@ -112,7 +114,7 @@ rep.run_forever(interval=60)               # пауза 60 секунд межд
 |---|---|
 | [examples/replicate_forever.py](examples/replicate_forever.py) | непрерывная репликация: один процесс, один цикл, без Docker и собственного пула потоков — то же, что выше, но готовое к запуску |
 | [examples/full_load_once.py](examples/full_load_once.py) | разовая полная выгрузка одного объекта: первая загрузка, добор истории, пересборка после нового реквизита |
-| [config/runner.py](config/runner.py) | многопоточный запуск: несколько обработчиков витрин, полные выгрузки по расписанию, несколько планов обмена в одном процессе |
+| [config/runner.py](config/runner.py) | один репликатор, примеры подключения витрин и полных выгрузок по расписанию; для нескольких узлов добавьте отдельные репликаторы |
 
 
 
@@ -131,6 +133,7 @@ docker run --rm --network host \
 ```
 
 `-v "$PWD/config:/config:ro"` — монтирует папку `config` из текущего каталога. В ней лежит файл [runner.py](https://github.com/pavel-v-sobolev/onecdc/blob/main/config/runner.py), а также подпапка с примерами обработчиков (config/handlers).
+Для запуска без своего скрипта уберите строку с `-v`.
 
 **Docker Compose.** Пример — [docker-compose.yml](https://github.com/pavel-v-sobolev/onecdc/blob/main/docker-compose.yml) в репозитории.
 
@@ -228,6 +231,8 @@ rep.run_forever(interval=60)   # основной режим: непрерывн
 загрузки: журнал `onecdc_replicator_log`, реестр объектов `onecdc_metadata_objects`, состояние обработчиков
 `onecdc_handlers`, реестр незавершённых записей `onecdc_writes_in_process`, реестр имён
 таблиц и колонок `onecdc_name_claims` и реестр читателей узлов обмена `onecdc_exchange_nodes`.
+Отдельно `dbmerge` ведёт журнал записей `dbmerge_tracking`; витрины `MartHandler` хранят своё
+состояние в `dbmerge_marts`. Эти таблицы не заменяют служебные таблицы OneCDC.
 
 Журнал загрузок растёт быстро — строка на объект на пакет, то есть миллионы строк в год, — поэтому
 у него есть срок хранения: `log_retention_days` (по умолчанию 30 суток, `0` — хранить всё). Уборка
@@ -335,30 +340,20 @@ OneCDC добавляет обработчик к логгеру `onecdc` с у�
 `MergeTracker`, а витрина читает его независимо от onecdc. Настройка журнала,
 владение tracker и запуск — в [MARTS.md](MARTS.md).
 
-```python
-from dbmerge import MartContext, MartHandler, dbmerge
+В [минимальном примере](MARTS.md#витрины-принадлежат-dbmerge) конструктору передаются `engine`
+и открытый `tracker=tracker`, затем вызывается `run_once()` или `run_forever()`. Старые
+`Handler` / `HandlerLoop` доступны для существующего кода, но примеры ниже используют `MartHandler`.
 
-class ZakazyKlientov(MartHandler):
-    destination = "ZakazyKlientov"
-    sources = ["AccumulationRegister_ZakazyKlientov"]
+Соберите `SELECT` со всеми `JOIN` по GUID-ключам и передайте его в `source_query` (dbmerge 2.7.0+).
+Создавать `VIEW` не нужно; в `setup` остаётся DDL таблицы витрины и индексов. Дальше обработчик работает так:
 
-    def process_changes(self, ctx: MartContext) -> None:
-        with dbmerge(ctx.engine, table_name=ctx.destination[1], schema=ctx.destination[0],
-                     source_table_name="ZakazyKlientov_view", tracker=ctx.tracker,
-                     lease_handle=ctx.lease_handle) as merge:
-            merge.exec(source_condition=merge.source_table.c.merged_on > ctx.watermark)
-```
-
-Конструктору передаются `engine` и открытый `tracker=tracker`, затем вызывается
-`run_once()` или `run_forever()`. Старые `Handler` / `HandlerLoop` доступны для
-существующего кода, но примеры витрин ниже используют только dbmerge.
-
-Оптимально начать с **представления (view)**: в нём собран `SELECT` со всеми `JOIN` по GUID-ключам.
-DDL можно прописать прямо в обработчике (`setup`) или завести отдельно. Дальше обработчик работает так:
-
-- библиотека вызывает его, передавая отметку `watermark` — нижнюю границу окна изменений;
-- обработчик пишет `SELECT`, который находит по представлению изменившиеся ключи условием
-  `merged_on > watermark` (`merged_on` есть и у таблиц, подключённых через `JOIN`, — см. пример);
+- контекст передаёт `watermark` (последнюю сохранённую отметку) и `next_watermark` (безопасную
+  верхнюю границу, которую можно сохранить после успешного прохода). Эти границы не создают снимок БД;
+- обработчик находит затронутые ключи по `merged_on > watermark` во всех участвующих таблицах,
+  включая присоединённые через `JOIN`. Как и в примерах ниже, читать можно правее
+  `next_watermark`: такие строки могут обработаться ещё раз, а сохранённая отметка всё равно
+  не перескочит через незавершённую запись. Начиная с dbmerge 2.6.0, без сохранённой отметки
+  первый проход выполняет полную пересборку даже без сигнала об изменениях;
 - этот `SELECT` уходит в условия обновления
   [dbmerge](https://github.com/pavel-v-sobolev/dbmerge): `source_condition` говорит, какие ключи
   взять из источника, `delete_condition` — в каком множестве ключей чистить строки, если что-то
@@ -380,12 +375,15 @@ DDL можно прописать прямо в обработчике (`setup`)
 Те же две витрины можно писать в ClickHouse
 ([config/handlers/zakazy_klientov_clickhouse.py](https://github.com/pavel-v-sobolev/onecdc/blob/main/config/handlers/zakazy_klientov_clickhouse.py),
 [config/handlers/zakazy_klientov_grouped_clickhouse.py](https://github.com/pavel-v-sobolev/onecdc/blob/main/config/handlers/zakazy_klientov_grouped_clickhouse.py)).
-Данные по-прежнему загружаются в PostgreSQL, а ClickHouse читает представления витрин сам, через
-базу с движком `PostgreSQL`, и сливает изменившиеся строки в таблицу `ReplacingMergeTree`. Данные
-идут с сервера на сервер, минуя Python. Такую базу один раз создаёт администратор ClickHouse,
+Данные по-прежнему загружаются в PostgreSQL, а ClickHouse выполняет `source_query` над исходными
+таблицами через базу с движком `PostgreSQL` и сливает изменившиеся строки в таблицу `ReplacingMergeTree`. Данные
+идут с сервера на сервер, минуя Python; соединения выполняются в ClickHouse, поэтому объём
+чтения из PostgreSQL может отличаться от варианта с представлением. Такую базу один раз создаёт администратор ClickHouse,
 и пароль PostgreSQL хранится там же. Драйвер ставится вместе с `pip install onecdc[clickhouse]`.
 Подключение к ClickHouse обработчик получает в конструкторе из `runner.py`, а адрес — из переменной
-`ONECDC_CLICKHOUSE_URL`.
+`ONECDC_CLICKHOUSE_URL`, если включить соответствующий блок шаблона. Стандартный Docker-образ
+содержит только драйвер PostgreSQL; для этих примеров соберите производный образ с
+`pip install "onecdc[clickhouse]"`.
 
 
 ---

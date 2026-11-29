@@ -15,6 +15,7 @@
 индексе (CDC-14).
 """
 
+import logging
 import uuid
 
 from onecdc.data_reader import DataReader
@@ -60,6 +61,16 @@ def test_a_primitive_stays_in_the_field_itself():
 
     # Строка и дата — так же: тип виден в Значение_Type, значение хранится как есть.
     assert _fields("текст", "Edm.String")["Значение"] == "текст"
+
+
+def test_an_enum_name_is_not_converted_to_a_guid(caplog):
+    with caplog.at_level(logging.WARNING, logger='onecdc.data_reader'):
+        fields = _fields('ОбменОтключен', 'StandardODATA.ВидыОбменаСКонтролирующимиОрганами')
+
+    assert fields['Значение'] == 'ОбменОтключен'
+    assert fields['Значение_Type'] == 'ВидыОбменаСКонтролирующимиОрганами'
+    assert fields['Значение' + COMPOSITE_GUID_SUFFIX] is None
+    assert not caplog.records
 
 
 def test_two_primitives_do_not_share_a_key():

@@ -21,7 +21,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import Engine, create_engine, make_url, text
+from sqlalchemy import Engine, create_engine, inspect, make_url, text
 
 from config.handlers import ZakazyKlientovClickHouse, ZakazyKlientovGroupedClickHouse
 from conftest import TEST_DB_URL
@@ -64,6 +64,7 @@ def clickhouse(db):
             f"'{_PG.database}', '{_PG.username}', '{_PG.password}', '{db.schema}')"))
     try:
         yield ClickHouseDB(engine=engine, database=database, source_database=source_database)
+        assert not inspect(db.engine).get_view_names(schema=db.schema)
     finally:
         with engine.begin() as conn:
             conn.execute(text(f"DROP DATABASE IF EXISTS `{source_database}`"))
@@ -86,6 +87,7 @@ def require_explicit_merge_lease(monkeypatch):
         original = module.dbmerge
 
         def guarded(*args, _original=original, **kwargs):
+            assert kwargs['source_query']
             assert isinstance(kwargs['tracker'], MergeTracker)
             assert kwargs['lease_handle'] is not None
             kwargs['lease_handle'].validate(kwargs['tracker'])
@@ -104,7 +106,7 @@ def loops():
 
 
 def _source_tables(db):
-    """Те колонки таблиц репликатора, которые читают представления примеров."""
+    """Те колонки таблиц репликатора, которые читают запросы примеров."""
     s = db.schema
     with db.engine.begin() as conn:
         conn.execute(text(f"""
@@ -298,7 +300,7 @@ def test_grouped_rebuild_replaces_whole_months(db, clickhouse, tracker, loops):
     order, nomenklatura = uuid.uuid4(), uuid.uuid4()
     _nomenklatura(db, nomenklatura, 'A-1')
     _movement(db, order, 1, datetime(2026, 6, 7), 5, nomenklatura)
-    _document(db, order, 'Z-1', datetime(2026, 6, 7))
+    _document(db, order, 'Z-1', datetime(1960, 6, 7))
 
     loop = _loop(db, ZakazyKlientovGroupedClickHouse(db.engine, clickhouse.engine, clickhouse.source_database,
                                                          clickhouse.database, tracker=tracker, schema=db.schema), loops)
@@ -309,10 +311,10 @@ def test_grouped_rebuild_replaces_whole_months(db, clickhouse, tracker, loops):
         conn.execute(text(
             f"INSERT INTO `{clickhouse.database}`.`ZakazyKlientovGrouped` "
             f"(Number, Year, Artikul, Zakazano, Period, Recorder_Keys, merged_on) VALUES "
-            f"('X-9', 2026, 'Q', 1, '2026-06-01', [], now64(6)), "
+            f"('X-9', 1960, 'Q', 1, '1960-06-01', [], now64(6)), "
             f"('X-8', 2020, 'Q', 1, '2020-01-01', [], now64(6))"))
 
     request_rebuild(db.engine, loop.destination, schema=db.schema)
     _run(db, loop)
     assert _mart(clickhouse, "ZakazyKlientovGrouped", GROUPED_COLUMNS) == [
-        ('Z-1', 2026, 'A-1', Decimal('5'), date(2026, 6, 1))]
+        ('Z-1', 1960, 'A-1', Decimal('5'), date(1960, 6, 1))]

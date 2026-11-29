@@ -17,8 +17,8 @@
     ONECDC_DB_URL=postgresql+psycopg2://user:pass@localhost:5432/dwh \\
     python examples/replicate_forever.py
 
-Если GUID узла неизвестен, оставьте ONECDC_QUEUE_GUID пустой. Цикл выведет список узлов
-в журнал и завершится с ошибкой; остановите процесс, задайте GUID и запустите снова.
+Если GUID узла неизвестен, оставьте ONECDC_QUEUE_GUID пустой. Неудачная итерация
+выведет список узлов и будет повторяться; остановите процесс, задайте GUID и запустите снова.
 """
 
 import logging

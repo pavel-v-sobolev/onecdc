@@ -10,11 +10,10 @@ import threading
 from unittest.mock import patch
 
 import pytest
-from dbmerge import MergeTracker, MartHandler, IncorrectParameter
+from dbmerge import MergeTracker, MartHandler, IncorrectParameter, dbmerge
 from sqlalchemy import (Boolean, Column, Integer, MetaData, Numeric, String, Table,
-                        insert, select, update, delete)
+                        insert, select, update, delete, func, inspect)
 
-from config.handlers.orders_by_customer import OrdersByCustomer
 from onecdc import DataObject, NameMapper
 from onecdc.db_writer import DBWriter
 from dbmerge import rebuild_requested, request_rebuild, request_stop, reset_stop
@@ -69,14 +68,36 @@ def test_mark_missing_is_tracked_even_when_full_load_has_no_pages(db, tracker, m
         rep.close()
 
 
+class _TotalsMart(MartHandler):
+    """Тестовая витрина для проверки жизненного цикла MartHandler."""
+
+    def setup(self, ctx):
+        schema, name = ctx.destination
+        self.table = Table(name, MetaData(), Column('customer_id', String(255), primary_key=True),
+                           Column('total', Numeric, nullable=False), schema=schema)
+        self.table.create(ctx.engine, checkfirst=True)
+        source_schema, source_name = next(iter(ctx.sources))
+        self.orders = Table(source_name, MetaData(), schema=source_schema, autoload_with=ctx.engine)
+
+    def process_changes(self, ctx):
+        orders = self.orders.c
+        totals = select(orders.customer_id, func.sum(orders.amount).label('total')).where(
+            orders.is_deleted_or_empty.is_(False), orders.customer_id.is_not(None)
+        ).group_by(orders.customer_id)
+        with dbmerge(ctx.engine, table_name=self.table.name, schema=self.table.schema,
+                     source_query=totals, delete_mode='delete', tracker=ctx.tracker,
+                     lease_handle=ctx.lease_handle) as merge:
+            merge.exec()
+
+
 def _orders(db, tracker):
     table = Table('orders', MetaData(), Column('id', Integer, primary_key=True),
                   Column('customer_id', String(255)), Column('amount', Numeric),
                   Column('is_deleted_or_empty', Boolean, nullable=False, default=False),
                   schema=db.schema)
     table.create(db.engine)
-    handler = OrdersByCustomer(db.engine, tracker=tracker, destination=(db.schema, 'totals'),
-                               sources=[(db.schema, 'orders')])
+    handler = _TotalsMart(db.engine, tracker=tracker, destination=(db.schema, 'totals'),
+                          sources=[(db.schema, 'orders')])
 
     def write(statement):
         def operation():
@@ -353,6 +374,7 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
     calls = []
 
     def guarded_merge(*args, **kwargs):
+        assert kwargs['source_query']
         assert kwargs['tracker'] is tracker
         handle = kwargs['lease_handle']
         assert handle is not None
@@ -363,6 +385,7 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
     monkeypatch.setattr(module, 'dbmerge', guarded_merge)
     handler = getattr(module, class_name)(db.engine, tracker=tracker, schema=db.schema)
     assert handler.run_once(rebuild=True)
+    assert not inspect(db.engine).get_view_names(schema=db.schema)
     assert calls
     assert tracker.last_merge(class_name, schema=db.schema).changed
     with db.engine.connect() as conn:
@@ -388,18 +411,17 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
 
 def test_example_lost_pass_lease_does_not_advance_watermark(db, tracker, monkeypatch):
     from dbmerge import LeaseLost
-    from config.handlers import orders_by_customer as module
 
     orders, handler, write = _orders(db, tracker)
     write(insert(orders).values(id=1, customer_id='a', amount=10))
-    original = module.dbmerge
+    original = dbmerge
 
     def lose_lease(*args, **kwargs):
         handle = kwargs['lease_handle']
         handle._lease.release(handle.name)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(module, 'dbmerge', lose_lease)
+    monkeypatch.setattr(sys.modules[__name__], 'dbmerge', lose_lease)
     with pytest.raises(LeaseLost):
         handler.run_once()
     assert tracker.watermark('totals', schema=db.schema) is None
@@ -417,7 +439,9 @@ def test_runner_stops_other_workers_and_propagates_startup_failure(monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError('worker startup')
 
-    monkeypatch.setattr(globals_['OrdersByCustomer'], 'run_forever', fail)
+    monkeypatch.setattr(globals_['ZakazyKlientov'], 'run_forever', fail)
+    monkeypatch.setattr(globals_['ZakazyKlientovGrouped'], 'run_forever',
+                        lambda *args, **kwargs: stopped.wait(timeout=5))
     monkeypatch.setitem(globals_, 'request_stop', lambda *args: stopped.set())
     with patch('signal.signal'):
         with pytest.raises(RuntimeError, match='worker startup'):

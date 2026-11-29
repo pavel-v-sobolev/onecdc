@@ -13,13 +13,13 @@
 
 Поэтому витрина хранит колонки-массивы "*_Keys": GUID-ы объектов 1С, из которых собрана строка.
 По GUID изменившихся объектов обработчик находит их прежние группы в массивах витрины
-и текущие группы в построчном представлении. Затем он пересобирает оба набора: группы,
+и текущие группы в построчном запросе. Затем он пересобирает оба набора: группы,
 в которых больше нет строк, удаляются.
 
-Смена ключа требует двух слоёв представлений:
-  1) _rows_view — построчный: все JOIN'ы описаны один раз, каждый источник отдаёт свой merged_on
+Расчёт разделён на два запроса:
+  1) rows_query — построчный: все JOIN'ы описаны один раз, каждый источник отдаёт свой merged_on
      отдельной колонкой, ссылки на источники выходят наружу как есть;
-  2) _view — агрегат поверх него, он и есть источник merge; здесь же ссылки сворачиваются в массивы.
+  2) source_query — агрегат поверх него, источник merge; здесь же ссылки сворачиваются в массивы.
 
 Соединения — LEFT, потому что объекты 1С поступают в обмене независимо: движения регистра могут
 поступить раньше своего документа или номенклатуры. INNER JOIN спрятал бы такие строки до прибытия
@@ -42,17 +42,9 @@ from dbmerge import MartContext, MartHandler, dbmerge
 
 
 
-def ddl(context: MartContext) -> str:
-    """
-    Сформировать DDL витрины, подставив имя схемы из контекста через f-строку.
-
-    Если схема не задана, пример использует public.
-    """
-    schema = context.destination[0] or 'public'
+def rows_query(schema: str | None) -> str:
+    schema = schema or 'public'
     return f"""
-CREATE OR REPLACE VIEW "{schema}"."ZakazyKlientovGrouped_rows_view"
-AS
-(
 SELECT
 	COALESCE(z."Number",'') "Number",
 	COALESCE(EXTRACT(YEAR FROM z."Date")::int, 0) "Year",
@@ -76,11 +68,11 @@ FROM "{schema}"."AccumulationRegister_ZakazyKlientov" s
 LEFT JOIN "{schema}"."Document_ZakazKlienta" z ON z."Ref_Key" = s."Recorder" AND
 	s."Recorder_Type"='Document_ЗаказКлиента'
 LEFT JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key"=s."Nomenklatura_Key"
-);
+"""
 
-CREATE OR REPLACE VIEW "{schema}"."ZakazyKlientovGrouped_view"
-AS
-(
+
+def source_query(schema: str | None) -> str:
+    return f"""
 SELECT
 	"Number",
 	"Year",
@@ -97,10 +89,14 @@ SELECT
 		ARRAY[]::uuid[]) "Recorder_Keys",
 	COALESCE(array_agg(DISTINCT "Nomenklatura_Key") FILTER (WHERE "Nomenklatura_Key" IS NOT NULL),
 		ARRAY[]::uuid[]) "Nomenklatura_Keys"
-FROM "{schema}"."ZakazyKlientovGrouped_rows_view"
+FROM ({rows_query(schema)}) AS source_rows
 GROUP BY "Number","Year","Artikul"
-);
+"""
 
+
+def ddl(context: MartContext) -> str:
+    schema = context.destination[0] or 'public'
+    return f"""
 CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientovGrouped" (
 	"Number" varchar,
 	"Year" int4,
@@ -125,7 +121,7 @@ CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientovGrouped_Recorder_Keys" ON
 CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientovGrouped_Nomenklatura_Keys" ON
 	"{schema}"."ZakazyKlientovGrouped" USING gin ("Nomenklatura_Keys");
 
--- Индекс под source_condition: агрегатная вьюшка фильтруется по ключу группы, а Number приходит
+-- Индекс под source_condition: агрегат фильтруется по ключу группы, а Number приходит
 -- из документа.
 CREATE INDEX IF NOT EXISTS "ix_Document_ZakazKlienta_Number" ON
 	"{schema}"."Document_ZakazKlienta" USING btree ("Number");
@@ -167,7 +163,7 @@ WITH changed_recorders AS (
 changed_nomenklatura AS (
     SELECT "Ref_Key" AS id FROM "{schema}"."Catalog_Nomenklatura"
      WHERE "merged_on" > :last_run_at
-)
+), source_rows AS NOT MATERIALIZED ({rows_query(schema)})
 
 -- PREVIOUS: группы, которые изменившиеся объекты давали раньше
 SELECT "Number", "Year" FROM "{schema}"."ZakazyKlientovGrouped"
@@ -177,13 +173,13 @@ SELECT "Number", "Year" FROM "{schema}"."ZakazyKlientovGrouped"
 UNION ALL
 
 -- CURRENT: группы, которые они дают сейчас
-SELECT "Number", "Year" FROM "{schema}"."ZakazyKlientovGrouped_rows_view"
+SELECT "Number", "Year" FROM source_rows
  WHERE "merged_on" > :last_run_at
 UNION ALL
-SELECT "Number", "Year" FROM "{schema}"."ZakazyKlientovGrouped_rows_view"
+SELECT "Number", "Year" FROM source_rows
  WHERE "ZakazKlienta_merged_on" > :last_run_at
 UNION ALL
-SELECT "Number", "Year" FROM "{schema}"."ZakazyKlientovGrouped_rows_view"
+SELECT "Number", "Year" FROM source_rows
  WHERE "Nomenklatura_merged_on" > :last_run_at
 """
 
@@ -198,7 +194,7 @@ def rebuild_blocks_sql(context: MartContext) -> str:
     """
     schema = context.destination[0] or 'public'
     return f"""
-SELECT DISTINCT "Period" FROM "{schema}"."ZakazyKlientovGrouped_rows_view"
+SELECT DISTINCT "Period" FROM ({rows_query(schema)}) AS source_rows
 UNION
 SELECT DISTINCT "Period" FROM "{schema}"."ZakazyKlientovGrouped"
 ORDER BY 1
@@ -239,8 +235,7 @@ class ZakazyKlientovGrouped(MartHandler):
 
             with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=context.destination[0],
-                         source_table_name="ZakazyKlientovGrouped_view",
-                         source_schema=context.destination[0], delete_mode='delete') as merge:
+                         source_query=source_query(context.destination[0]), delete_mode='delete') as merge:
                 merge.exec(source_condition=merge.source_table.c["Period"] == period,
                            delete_condition=merge.table.c["Period"] == period)
 
@@ -255,15 +250,14 @@ class ZakazyKlientovGrouped(MartHandler):
 
         with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=context.destination[0],
-                     # Источник данных — представление в той же схеме, что и витрина.
-                     source_table_name="ZakazyKlientovGrouped_view", source_schema=context.destination[0],
+                     source_query=source_query(context.destination[0]),
                      delete_mode='delete') as merge:
             # Ключ группы составной, поэтому сравнение row-value: (Number, Year) IN (SELECT
             # Number, Year ...). В остальном ничего не меняется по сравнению с одиночным ключом.
             source_key = tuple_(merge.source_table.c["Number"], merge.source_table.c["Year"])
             target_key = tuple_(merge.table.c["Number"], merge.table.c["Year"])
 
-            # Берём из представления все строки этих групп и удаляем в витрине тоже по ним, а не по
+            # Берём из запроса все строки этих групп и удаляем в витрине тоже по ним, а не по
             # содержимому staging-таблицы. Группы, из которой всё уехало, в staging нет — по нему
             # её было бы не удалить. Удаление по ключу группы (а не по PK) заодно убирает те
             # Artikul, что из группы выпали, в том числе при переименовании Code.

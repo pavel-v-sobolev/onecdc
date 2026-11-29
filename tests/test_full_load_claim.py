@@ -63,6 +63,22 @@ def test_owner_is_unique_per_replicator(db):
     assert str(os.getpid()) in first._full_load_claim.owner
 
 
+def test_close_stops_full_load_and_write_heartbeats(db):
+    rep = _replicator(db)
+    try:
+        with rep.claim_full_load(OBJECT) as claimed:
+            assert claimed
+        with rep.writes.track(OBJECT):
+            pass
+    finally:
+        rep.close()
+
+    for component in (rep._full_load_claim, rep.writes):
+        assert component._closed.is_set()
+        thread = component._heartbeat_thread
+        assert thread is None or not thread.is_alive()
+
+
 def test_another_process_is_refused(db):
     first, second = _replicator(db), _replicator(db)
     with first.claim_full_load(OBJECT) as claimed_first:

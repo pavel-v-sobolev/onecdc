@@ -1,12 +1,12 @@
 """
 Витрина-агрегат по (Номер документа, Год, Артикул) в ClickHouse: пересчёт групп из
 zakazy_klientov_grouped.py с записью в ClickHouse. Почему пересчитывается группа целиком, зачем
-два слоя представлений и откуда заглушки в ключе группы, объяснено там. Как ClickHouse читает
-представления PostgreSQL и откуда берётся база onecdc_pg — в zakazy_klientov_clickhouse.py.
+два запроса и откуда заглушки в ключе группы, объяснено там. Как ClickHouse читает
+таблицы PostgreSQL и откуда берётся база onecdc_pg — в zakazy_klientov_clickhouse.py.
 Здесь описано то, что ClickHouse меняет в пересчёте групп.
 
 1) Группы для пересчёта находит один запрос в ClickHouse. Текущие группы изменившихся строк
-   (CURRENT) он берёт из построчного представления PostgreSQL, прежние группы (PREVIOUS) — из самой
+   (CURRENT) он берёт из построчного запроса, прежние группы (PREVIOUS) — из самой
    витрины: в её массивах Recorder_Keys ищутся документы, изменившиеся за окно.
 
 2) Массив Nomenklatura_Keys не нужен. Ключ группы (Number, Year) берётся только из документа:
@@ -19,57 +19,48 @@ zakazy_klientov_grouped.py с записью в ClickHouse. Почему пер�
 """
 
 from sqlalchemy import Engine, text, tuple_
-
 from dbmerge import MartContext, MartHandler, dbmerge
 
+from .zakazy_klientov_grouped import rows_query as postgres_rows_query
 
 
-def postgres_ddl(context: MartContext) -> str:
-    """Построчное и агрегатное представления и индексы под них в PostgreSQL."""
-    schema = context.destination[0] or 'public'
+def rows_query(source_database: str) -> str:
     return f"""
-CREATE OR REPLACE VIEW "{schema}"."ZakazyKlientovGroupedClickHouse_rows_view"
-AS
-(
 SELECT
-	COALESCE(z."Number",'') "Number",
-	COALESCE(EXTRACT(YEAR FROM z."Date")::int, 0) "Year",
-	COALESCE(n."Code",'') "Artikul",
-	s."Zakazano" * (NOT s."is_deleted_or_empty")::int *  --обнулим значение для удаленных строк
-		(CASE WHEN s."RecordType"='Receipt' THEN 1 ELSE -1 END) --проверим тип операции + или -
-			"Zakazano",
-	s."merged_on",
-	z."merged_on" "ZakazKlienta_merged_on",
-	n."merged_on" "Nomenklatura_merged_on",
-	COALESCE(date_trunc('month', z."Date")::date, DATE '1900-01-01') "Period",
-	s."Recorder"
-FROM "{schema}"."AccumulationRegister_ZakazyKlientov" s
-LEFT JOIN "{schema}"."Document_ZakazKlienta" z ON z."Ref_Key" = s."Recorder" AND
-	s."Recorder_Type"='Document_ЗаказКлиента'
-LEFT JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key"=s."Nomenklatura_Key"
-);
+	coalesce(z.Number, '') AS Number,
+	toInt32(coalesce(toYear(z.Date), 0)) AS Year,
+	coalesce(n.Code, '') AS Artikul,
+	toDecimal64(s.Zakazano, 3) * if(s.is_deleted_or_empty, 0, 1) *
+		if(s.RecordType = 'Receipt', 1, -1) AS Zakazano,
+	s.merged_on AS merged_on,
+	z.merged_on AS ZakazKlienta_merged_on,
+	n.merged_on AS Nomenklatura_merged_on,
+	coalesce(makeDate32(toYear(z.Date), toMonth(z.Date), 1), toDate32('1900-01-01')) AS Period,
+	s.Recorder AS Recorder
+FROM `{source_database}`.`AccumulationRegister_ZakazyKlientov` AS s
+LEFT JOIN (
+	SELECT Ref_Key, Number, toNullable(Date) AS Date, toNullable(merged_on) AS merged_on
+	FROM `{source_database}`.`Document_ZakazKlienta`
+) AS z ON z.Ref_Key = s.Recorder AND s.Recorder_Type = 'Document_ЗаказКлиента'
+LEFT JOIN (
+	SELECT Ref_Key, Code, toNullable(merged_on) AS merged_on
+	FROM `{source_database}`.`Catalog_Nomenklatura`
+) AS n ON n.Ref_Key = s.Nomenklatura_Key
+"""
 
-CREATE OR REPLACE VIEW "{schema}"."ZakazyKlientovGroupedClickHouse_view"
-AS
-(
+
+def source_query(source_database: str) -> str:
+    return f"""
 SELECT
-	"Number",
-	"Year",
-	"Artikul",
-	SUM("Zakazano") "Zakazano",
-	MAX("Period") "Period",
-	MAX("merged_on") "merged_on",
-	COALESCE(array_agg(DISTINCT "Recorder") FILTER (WHERE "Recorder" IS NOT NULL),
-		ARRAY[]::uuid[]) "Recorder_Keys"
-FROM "{schema}"."ZakazyKlientovGroupedClickHouse_rows_view"
-GROUP BY "Number","Year","Artikul"
-);
-
-CREATE INDEX IF NOT EXISTS "ix_Document_ZakazKlienta_Number" ON
-	"{schema}"."Document_ZakazKlienta" USING btree ("Number");
-
-CREATE INDEX IF NOT EXISTS "ix_AccumulationRegister_ZakazyKlientov_Nomenklatura_Key" ON
-	"{schema}"."AccumulationRegister_ZakazyKlientov" USING btree ("Nomenklatura_Key");
+	r.Number AS Number,
+	r.Year AS Year,
+	r.Artikul AS Artikul,
+	sumOrNull(r.Zakazano) AS Zakazano,
+	max(r.Period) AS Period,
+	max(r.merged_on) AS merged_on,
+	arraySort(groupUniqArray(r.Recorder)) AS Recorder_Keys
+FROM ({rows_query(source_database)}) AS r
+GROUP BY r.Number, r.Year, r.Artikul
 """
 
 
@@ -98,30 +89,31 @@ def groups_to_handle_sql(database: str, source_database: str) -> str:
     Группы, которые надо пересчитать за окно (:last_run_at — конец прошлого прогона), запросом
     в ClickHouse: PREVIOUS — что изменившиеся документы давали раньше, CURRENT — что дают сейчас.
 
-    Каждая ветка, которая читает PostgreSQL, сравнивает merged_on с константой: такое условие
-    ClickHouse передаёт в PostgreSQL, и тот идёт по индексу merged_on. PREVIOUS читает витрину без
-    FINAL: старая версия строки может добавить лишнюю группу, но она просто пересчитается заново.
+    PREVIOUS читает витрину без FINAL: старая версия строки может добавить лишнюю группу,
+    но она просто пересчитается заново.
     """
     return f"""
+SELECT DISTINCT Number, Year FROM (
 SELECT Number, Year FROM `{database}`.`ZakazyKlientovGrouped`
  WHERE hasAny(Recorder_Keys, (SELECT groupArray(Ref_Key)
                                 FROM `{source_database}`.`Document_ZakazKlienta`
                                WHERE merged_on > :last_run_at))
 UNION ALL
-SELECT Number, Year FROM `{source_database}`.`ZakazyKlientovGroupedClickHouse_rows_view`
+SELECT Number, Year FROM ({rows_query(source_database)}) AS source_rows
  WHERE merged_on > :last_run_at
 UNION ALL
-SELECT Number, Year FROM `{source_database}`.`ZakazyKlientovGroupedClickHouse_rows_view`
+SELECT Number, Year FROM ({rows_query(source_database)}) AS source_rows
  WHERE ZakazKlienta_merged_on > :last_run_at
 UNION ALL
-SELECT Number, Year FROM `{source_database}`.`ZakazyKlientovGroupedClickHouse_rows_view`
+SELECT Number, Year FROM ({rows_query(source_database)}) AS source_rows
  WHERE Nomenklatura_merged_on > :last_run_at
+) AS affected_groups
 """
 
 
 def postgres_months_sql(context: MartContext) -> str:
-    schema = context.destination[0] or 'public'
-    return f'SELECT DISTINCT "Period" FROM "{schema}"."ZakazyKlientovGroupedClickHouse_rows_view"'
+    return f"""SELECT DISTINCT CASE WHEN "Year" = 0 THEN DATE '1900-01-01' ELSE "Period" END
+FROM ({postgres_rows_query(context.destination[0])}) AS source_rows"""
 
 
 def clickhouse_months_sql(database: str) -> str:
@@ -129,7 +121,7 @@ def clickhouse_months_sql(database: str) -> str:
 
 
 class ZakazyKlientovGroupedClickHouse(MartHandler):
-    # Таблицы PostgreSQL, которые читают представления (см. zakazy_klientov_grouped.py).
+    # Таблицы PostgreSQL, которые читает source_query.
     sources = ["AccumulationRegister_ZakazyKlientov", "Document_ZakazKlienta", "Catalog_Nomenklatura"]
 
     def __init__(self, engine: Engine, clickhouse: Engine, source_database: str,
@@ -147,7 +139,6 @@ class ZakazyKlientovGroupedClickHouse(MartHandler):
         self.database = database or clickhouse.url.database or 'default'
 
     def setup(self, context: MartContext) -> None:
-        self.execute(context, postgres_ddl(context))
         with self.clickhouse.begin() as conn:
             conn.execute(text(clickhouse_ddl(self.database)))
 
@@ -171,8 +162,7 @@ class ZakazyKlientovGroupedClickHouse(MartHandler):
 
             with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=self.database,
-                         source_table_name="ZakazyKlientovGroupedClickHouse_view",
-                         source_schema=self.source_database, delete_mode='delete') as merge:
+                         source_query=source_query(self.source_database), delete_mode='delete') as merge:
                 merge.exec(source_condition=merge.source_table.c["Period"] == period,
                            delete_condition=merge.table.c["Period"] == period)
 
@@ -180,22 +170,23 @@ class ZakazyKlientovGroupedClickHouse(MartHandler):
             yield label
 
     def process_changes(self, context: MartContext) -> None:
-        # Выборка групп уходит в merge дважды, поэтому её не выполняют, а готовят: text() с окном,
-        # связанным как обычный параметр, — как в zakazy_klientov_grouped.py.
-        groups_to_handle = text(groups_to_handle_sql(self.database, self.source_database)).bindparams(
-            last_run_at=context.watermark)
+        # Не оставляем чтение PostgreSQL фоновой мутации DELETE в ClickHouse.
+        # Снимаем ключи один раз и используем тот же набор при загрузке и удалении.
+        with self.clickhouse.connect() as conn:
+            groups = [(number, year) for number, year in conn.execute(
+                text(groups_to_handle_sql(self.database, self.source_database)),
+                {'last_run_at': context.watermark})]
+        if not groups:
+            return
 
         with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=self.database,
-                     source_table_name="ZakazyKlientovGroupedClickHouse_view",
-                     source_schema=self.source_database, delete_mode='delete') as merge:
+                     source_query=source_query(self.source_database), delete_mode='delete') as merge:
             source_key = tuple_(merge.source_table.c["Number"], merge.source_table.c["Year"])
             target_key = tuple_(merge.table.c["Number"], merge.table.c["Year"])
 
-            # Группы dbmerge выбирает сам и в PostgreSQL отдаёт их списком: IN с подзапросом
-            # ClickHouse туда не передаёт. Удаление идёт в ClickHouse по тем же группам.
-            merge.exec(source_condition=source_key.in_(groups_to_handle),
-                       delete_condition=target_key.in_(groups_to_handle))
+            merge.exec(source_condition=source_key.in_(groups),
+                       delete_condition=target_key.in_(groups))
 
         context.logger.info(
             f'Data Mart changes applied since {context.watermark}; '

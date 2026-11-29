@@ -195,6 +195,7 @@ class NameMapper:
         return result
 
     def get_column_mapping(self, columns: list[str], object_name: str) -> dict[str, str]:
+        """Сопоставить имена полей 1С с колонками БД в пределах одного объекта."""
         return {col: self.map_field_name(col, object_name) for col in columns}
 
     def prefetch(self, scope: str, source_names) -> None:

@@ -1,8 +1,14 @@
 # Витрины dbmerge — beta
 
-Требуется dbmerge >= 2.5.0. Существующие `Handler`/`HandlerLoop` работают по-прежнему.
+Требуется `dbmerge >= 2.7.0`. Существующие `Handler`/`HandlerLoop` работают по-прежнему.
 Новые витрины используют отдельный журнал `dbmerge_tracking` и состояние
 `dbmerge_marts`: старые сигналы и прогресс обработчиков автоматически не переносятся.
+
+**Обновление с dbmerge 2.5.x–2.7.0 на 2.7.1 или новее.** Остановите все старые процессы
+витрин с этим журналом и дождитесь окончания их проходов, прежде чем запускать новые.
+Версии используют разные записи аренды и не исключают одновременную работу друг друга.
+Миграция схемы для этой смены ключей не требуется; сохранённые отметки и состояние пересборки
+остаются. См. [журнал изменений dbmerge](https://github.com/pavel-v-sobolev/dbmerge/blob/2.7.2/CHANGELOG.md).
 
 ## Журнал репликатора
 
@@ -27,14 +33,15 @@ with MergeTracker(engine, schema="service") as tracker:
         rep.close()
 ```
 
-Для CDC также задайте `exchange_name` и `queue_guid`. Перед закрытием tracker
-остановите репликатор и дождитесь фоновых загрузок. Tracker принадлежит приложению.
+Для CDC также задайте `exchange_name` и `queue_guid`. Перед закрытием журнала
+остановите всех его пользователей: репликаторы, фоновые загрузки и витрины.
 В примере `service.dbmerge_tracking` хранит журнал, а данные и собственные
 служебные таблицы onecdc остаются в схеме `source`. Внешний tracker не закрывается
 при `rep.close()`. Для нескольких репликаторов и витрин удобно явно передавать
 один общий tracker либо использовать один и тот же журнал из разных процессов.
 В журнал попадают merge изменений, страницы полной загрузки и пометка пропавших
-строк; нулевой результат не считается изменением. Scope — `changes`/`full_load`.
+строк. Операция с нулевым результатом может быть записана, но не считается изменением.
+Категория операции (`scope`) — `changes` или `full_load`.
 Все процессы записи источников должны использовать этот журнал: запись мимо него
 не даёт витринам сигнала и не удерживает безопасную границу окна.
 
@@ -48,39 +55,34 @@ OneCDC нужен только как производитель данных и
 бизнес-схемы `(schema, table)`.
 
 Автономные примеры PostgreSQL и ClickHouse, блочная пересборка и раннер находятся
-в [examples dbmerge 2.5.0](https://github.com/pavel-v-sobolev/dbmerge/tree/2.5.0/examples).
-Полный контракт и ограничения описаны в
-[TRACKING_AND_MARTS.md](https://github.com/pavel-v-sobolev/dbmerge/blob/2.5.0/TRACKING_AND_MARTS.md).
+в [examples dbmerge 2.7.2](https://github.com/pavel-v-sobolev/dbmerge/tree/2.7.2/examples).
+Контракт этой версии описан в [TRACKING_AND_MARTS.md](https://github.com/pavel-v-sobolev/dbmerge/blob/2.7.2/TRACKING_AND_MARTS.md).
 
-Локальный минимальный пример — `config/handlers/orders_by_customer.py`, запуск —
-`config/runner_marts.py`. Он пересчитывает весь агрегат активных заказов и применяет его
-через tracked merge с заимствованной арендой и учитывает удаления и перенос заказа между покупателями. Источник:
-`orders(customer_id, amount, is_deleted_or_empty)`. Имена и типы адаптируйте
-к своей схеме NameMapper. Для больших таблиц используйте примеры dbmerge.
-Все четыре `ZakazyKlientov*` примера также переведены на `dbmerge.MartHandler`.
+`config/runner_marts.py` запускает две PostgreSQL-витрины для регистра «Заказы клиентов».
+Все четыре примера `ZakazyKlientov*` используют `dbmerge.MartHandler` и передают
+`SELECT` напрямую через `source_query` (dbmerge 2.7.0+). `setup` не создаёт представлений.
+Ранее созданные представления примеры больше не используют и автоматически не удаляют.
 Они получают открытый tracker в конструкторе; каждая merge-запись явно передаёт
 `tracker=context.tracker, lease_handle=context.lease_handle`.
 PostgreSQL: `ZakazyKlientov(engine, tracker=tracker, schema="source")`.
 ClickHouse: `ZakazyKlientovClickHouse(engine, clickhouse, "onecdc_pg",
 tracker=tracker, schema="source")`. Классы `Grouped` настраиваются так же.
-Схема источников PostgreSQL одновременно задаёт схему views и логическую
-идентичность mart; физическая база ClickHouse задаётся аргументом `database`.
+Схема источников PostgreSQL одновременно задаёт схему витрин PostgreSQL и логическую
+идентичность витрин ClickHouse; физическая база ClickHouse задаётся аргументом `database`.
 Междвижковая аренда не является атомарным SQL-fencing в ClickHouse.
 
 ```python
 from dbmerge import MergeTracker
-from config.handlers.orders_by_customer import OrdersByCustomer
+from config.handlers import ZakazyKlientov
 
 with MergeTracker(engine, schema="service") as tracker:
-    mart = OrdersByCustomer(engine, tracker=tracker,
-                            destination=("dwh", "orders_by_customer"),
-                            sources=[("source", "orders")])
+    mart = ZakazyKlientov(engine, tracker=tracker, schema="source")
     mart.run_once()               # один проход, исключения передаются вызывающему
     mart.run_once(rebuild=True)   # запросить полную пересборку и выполнить проход
     # mart.run_forever(poll_interval=60)
 ```
 
-Tracker создаёт и закрывает приложение, только после остановки всех workers.
+Приложение создаёт tracker до старта циклов и закрывает его после их остановки.
 Для прямого управления циклом создайте `loop = mart.loop()` и гарантируйте
 `loop.close()` в `finally`.
 При непрерывном запуске `run_forever()` закрывает цикл на выходе.
@@ -98,6 +100,10 @@ setup, rebuild и changes. `lease_options=None` отключает коорди�
 и `run_mart` удалены из beta API. `onecdc.marts` оставлен только для
 совместимых импортов классов и функций управления, без адаптера запуска.
 
+Начиная с dbmerge 2.6.0, при недоступной аренде отдельный merge с `lease_options`
+вызывает `LeaseBusy`, а не возвращает `None`. Цикл витрины обрабатывает занятость без
+продвижения прогресса; перехватывать исключение внутри обработчика и выдавать его за успех не нужно.
+
 Все примеры пишут данные через tracked merge с явной арендой прохода.
 Произвольный SQL вне merge не получает автоматически SQL-fencing.
 Для защищённых merge используйте явный handle, как в примерах dbmerge.
@@ -109,9 +115,9 @@ changes между блоками rebuild. Эксперимент с двумя 
 ## Пересборка и остановка
 
 ```python
-from dbmerge import request_rebuild, rebuild_requested, request_stop, reset_stop
+from dbmerge import request_rebuild, rebuild_requested
 
-destination = ("dwh", "orders_by_customer")
+destination = ("source", "ZakazyKlientov")
 request_rebuild(engine, destination, schema="service")
 pending = rebuild_requested(engine, destination, schema="service")
 ```
@@ -138,6 +144,12 @@ ONECDC_LIVE_WRITE=1 uv run pytest tests/test_live_odata_traffic.py -m integratio
 перепроводит документ, отменяет и восстанавливает проведение. После каждого
 CDC-прохода сравнивает все строки витрин с views через `EXCEPT ALL` в обе стороны.
 Повторное чтение пакета не должно запускать лишние пересчёты.
+
+Для теста нужен проведённый заказ с активными движениями, которому конфигурация 1С
+разрешает отмену проведения. Если 1С отклоняет `Unpost` для выбранного заказа,
+запустите тест с `ONECDC_LIVE_EXCLUDE_ORDER` равной `Ref_Key` этого заказа:
+его пропустят при выборе следующего кандидата. Код HTTP 500 сам по себе не
+подтверждает, что состояние документа осталось прежним; тест проверяет его чтением.
 
 `notify_changes=False`: пакеты не списываются. Исходные поля и состояние
 проведения сохраняются в `/tmp/onecdc_traffic_*-restore.json` до записи;

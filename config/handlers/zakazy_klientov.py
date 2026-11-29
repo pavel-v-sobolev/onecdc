@@ -2,10 +2,11 @@
 Витрина строк регистра «Заказы клиентов» с артикулами из справочника номенклатуры.
 
 Обработчик запускается при изменении регистра или номенклатуры в целевой БД и получает
-окно (context.watermark, context.next_watermark]. По этому окну он выбирает строки для пересчёта.
+окно прогресса (context.watermark, context.next_watermark]. Для пересчёта выбираются все
+видимые строки правее context.watermark, в том числе те, что могут обработаться повторно.
 
 Объекты 1С загружаются независимо: номенклатура может поступить позже движений регистра.
-Поэтому представление содержит отдельную колонку merged_on для каждого источника.
+Поэтому запрос содержит отдельную колонку merged_on для каждого источника.
 Пересчитываются строки, у которых обновился хотя бы один источник. Если проверять только
 merged_on регистра, поздняя загрузка номенклатуры не вызовет пересчёта, и артикул останется NULL.
 """
@@ -15,17 +16,10 @@ from dbmerge import MartContext, MartHandler, dbmerge
 
 
 
-def ddl(context: MartContext) -> str:
-    """
-    Сформировать DDL витрины, подставив имя схемы из контекста через f-строку.
-
-    Если схема не задана, пример использует public.
-    """
-    schema = context.destination[0] or 'public'
+def source_query(schema: str | None) -> str:
+    """Запрос источника для пересборки и инкрементального прохода."""
+    schema = schema or 'public'
     return f"""
-CREATE OR REPLACE VIEW "{schema}"."ZakazyKlientov_view"
-AS
-(
 SELECT
 	s."Recorder",
 	s."Recorder_Type",
@@ -40,8 +34,12 @@ SELECT
 	s."is_deleted_or_empty"
 FROM "{schema}"."AccumulationRegister_ZakazyKlientov" s
 LEFT JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key"=s."Nomenklatura_Key"
-);
+"""
 
+
+def ddl(context: MartContext) -> str:
+    schema = context.destination[0] or 'public'
+    return f"""
 CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientov" (
 	"Recorder" uuid,
 	"Recorder_Type" varchar,
@@ -110,8 +108,6 @@ class ZakazyKlientov(MartHandler):
                          sources=[(schema, name) for name in self.sources], **lease_kwargs)
 
     def setup(self, context: MartContext) -> None:
-        # Один раз за процесс, а не на каждый вызов: полная выгрузка сигналит постранично, и
-        # CREATE OR REPLACE VIEW на каждую страницу брал бы блокировки на пустом месте.
         self.execute(context, ddl(context))
 
     def rebuild(self, context: MartContext):
@@ -131,8 +127,7 @@ class ZakazyKlientov(MartHandler):
 
             with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=context.destination[0],
-                         source_table_name="ZakazyKlientov_view",
-                         source_schema=context.destination[0]) as merge:
+                         source_query=source_query(context.destination[0])) as merge:
                 period = merge.source_table.c["Period"]
                 # Пустые наборы регистра тоже представлены строками: Period у них NULL.
                 # Отдельная метка сортируется до месяцев и поддерживает resume.
@@ -146,27 +141,21 @@ class ZakazyKlientov(MartHandler):
     def process_changes(self, context: MartContext) -> None:
         # delete_mode не задан (по умолчанию 'no'): удалять из витрины нечего. Строки из целевых
         # таблиц физически не исчезают — выпавшую из набора движений репликатор помечает
-        # is_deleted_or_empty и гасит ресурсы, а представление её не фильтрует. Значит такая строка
+        # is_deleted_or_empty и гасит ресурсы, а запрос её не фильтрует. Значит такая строка
         # поступит сюда как обычное изменение и обновит строку витрины нулём и флагом.
         with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=context.destination[0],
-                     # Источник данных — представление в той же схеме, что и витрина.
-                     source_table_name="ZakazyKlientov_view",
-                     source_schema=context.destination[0]) as merge:
+                     source_query=source_query(context.destination[0])) as merge:
 
             # Ключ витрины совпадает с ключом строки регистра, и удаления нет, поэтому единица
             # пересчёта — строка: берём те, у которых стал свежее хоть один источник. (Там, где
             # ключ витрины другой — например, агрегат по GROUP BY, — так нельзя: см. соседний
             # zakazy_klientov_grouped.py, где пересчитывается группа целиком.)
             #
-            # Обе ветви используют одно представление: логика соединений не дублируется, различаются они
+            # Обе ветви используют один запрос: логика соединений не дублируется, различаются они
             # только колонкой в WHERE. ALL — потому что дедупликация не нужна: результат уходит
             # в IN (...), где дубликаты не мешают.
-            #
-            # Подзапрос обращается к тому же представлению, что и внешний запрос, и это не делает его
-            # коррелированным: у внутреннего SELECT своя область видимости, и имя представления внутри
-            # относится к нему. Алиас тут не нужен — он лишь дал бы второе имя в EXPLAIN.
-            changed = merge.source_table
+            changed = merge.source_table.alias('changed')
             row_key = (changed.c["Recorder"], changed.c["Recorder_Type"], changed.c["LineNumber"])
 
             # Нижняя граница окна берётся из контекста как есть: там всегда дата, и на первом
@@ -195,17 +184,12 @@ class ZakazyKlientov(MartHandler):
             # при чём: замена LEFT на INNER плана не меняет.
             #
             # В варианте с UNION ALL в каждой ветке остаётся предикат ровно по одной базовой
-            # таблице. Такой предикат планировщик опускает внутрь представления, в скан этой таблицы, и
+            # таблице. Такой предикат планировщик опускает внутрь запроса, в скан этой таблицы, и
             # ветка заходит через её индекс merged_on (их заводит сам репликатор, см.
             # DBWriter._ensure_merged_on_index). LEFT JOIN не мешает: `n.merged_on >
             # last_run_at` для несопоставленных строк даёт NULL, предикат null-rejecting, и
             # внешнее соединение в
             # этой ветке схлопывается во внутреннее.
-            #
-            # Замер на синтетике (регистр 2 млн строк, окно ~0.5%): OR — 620 мс с полным сканом
-            # регистра, UNION ALL из того же представления — 98 мс без единого seq scan. Переписывать
-            # соединения руками ради этого не нужно: руками получилось 83 мс, разница в пределах
-            # накладных расходов на представление.
             #
             # Ещё два условия, без которых выигрыша не будет:
             #  - random_page_cost под SSD (1.1 вместо дефолтных 4): иначе планировщик предпочтёт

@@ -1,5 +1,7 @@
 """
-Обработчики изменений загруженных таблиц и циклы их выполнения.
+Совместимый API обработчиков OneCDC: Handler, HandlerLoop и их сигналы.
+
+Витрины dbmerge.MartHandler используют отдельный журнал MergeTracker (см. MARTS.md).
 
 Обработчик объявляет ON — список имён таблиц БД — и метод handle(context). Можно
 наследоваться от Handler, передать модуль с ON/handle или функцию с атрибутом ON.
@@ -213,6 +215,7 @@ class Handler:
 
     @property
     def name(self) -> str:
+        """Ключ состояния обработчика в БД: заданное NAME или имя класса."""
         return self.NAME or type(self).__name__
 
     def setup(self, context: HandlerContext) -> None:

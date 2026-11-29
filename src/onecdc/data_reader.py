@@ -3,8 +3,8 @@
 
 DataReader читает страницы объектов и сохраняет их в DataObject, где значения
 сгруппированы по колонкам. Табличные части представлены отдельными DataObject
-и связаны с владельцем. При включённой опции модуль дочитывает субконто регистров
-бухгалтерии. Чтение пакетов изменений реализовано наследником ChangeReader.
+и связаны с владельцем. Субконто регистров бухгалтерии не загружаются.
+Чтение пакетов изменений реализовано наследником ChangeReader.
 """
 
 from __future__ import annotations
@@ -137,6 +137,7 @@ class DataObject(UserDict):
         self.add_records(records)
 
     def add_records(self, records: list):
+        """Добавить строки к поколоночным данным, заполняя отсутствующие поля значением None."""
         for record in records:
             for k,v in record.items():
                 if k not in self.data.keys():
@@ -206,8 +207,9 @@ def _composite_reference_fields(raw: dict, metadata_obj) -> set:
     Составные поля, в которых у этой записи лежит ссылка (а не число, строка или дата).
 
     Тип конкретного значения приходит в парном <поле>_Type: у ссылок это имя объекта 1С, у
-    примитивов — Edm.Double / Edm.String / Edm.DateTime и т.п. Метаданные OData объявляют само поле
-    строкой и о составе типа не говорят ничего, поэтому решать приходится по каждой записи.
+    примитивов — Edm.Double / Edm.String / Edm.DateTime и т.п. Перечисления тоже именуются типами
+    1С, но их значения — имена элементов, не GUID. Метаданные объявляют составное поле строкой,
+    поэтому проверяем и тип значения, и форму самого значения.
 
     Само поле хранит значение как пришло, текстом, всегда. Ссылка дополнительно кладётся в
     соседнюю <поле>_Guid — по ней джойнятся ключи других таблиц, а это основной сценарий.
@@ -222,9 +224,16 @@ def _composite_reference_fields(raw: dict, metadata_obj) -> set:
         if not field_name.endswith('_Type') or not isinstance(value, str):
             continue
         base_name = field_name.removesuffix('_Type')
-        if base_name in raw and base_name + COMPOSITE_GUID_SUFFIX in metadata_obj.keys():
-            if not value.startswith(EDM_TYPE_PREFIX):
-                references.add(base_name)
+        if value.startswith(EDM_TYPE_PREFIX) or base_name + COMPOSITE_GUID_SUFFIX not in metadata_obj:
+            continue
+        raw_value = raw.get(base_name)
+        if not isinstance(raw_value, str):
+            continue
+        try:
+            uuid.UUID(raw_value)
+        except ValueError:
+            continue
+        references.add(base_name)
     return references
 
 

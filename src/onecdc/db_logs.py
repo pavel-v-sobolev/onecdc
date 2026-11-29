@@ -474,6 +474,7 @@ class ReplicatorLog:
         return removed
 
     def start(self, exchange: str, obj: str, message_no: int | None, load_type: str) -> int:
+        """Открыть запись журнала с нулевыми счётчиками и вернуть её идентификатор."""
         self.cleanup_if_due()
         # Счётчики стартуют с нуля — их наращивает write_result (col = col + n) по мере сохранений.
         with self.engine.begin() as conn:

@@ -44,6 +44,7 @@ class ChangeReader(DataReader):
         self.message_no = 0
 
     def read_changes(self):
+        """Прочитать следующий пакет в память, заменив предыдущие данные без подтверждения 1С."""
         # Узел не задан — дальше идти бессмысленно: подсказываем, из чего выбирать.
         if not self.queue_guid:
             self._raise_no_queue_guid()

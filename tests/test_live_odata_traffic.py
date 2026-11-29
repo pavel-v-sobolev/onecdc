@@ -17,6 +17,7 @@ from dbmerge import MergeTracker, reset_stop
 from sqlalchemy import create_engine, inspect, text
 
 from config.handlers import ZakazyKlientov, ZakazyKlientovGrouped
+from config.handlers import zakazy_klientov, zakazy_klientov_grouped
 from debug_config import contour
 from onecdc import Replicator
 from onecdc.common_functions import odata_auth_header
@@ -79,14 +80,18 @@ def test_live_odata_traffic_updates_marts():
                     assert mart.run_once(rebuild=True)
 
                 with engine.connect() as conn:
-                    candidate = conn.execute(text(f'''
+                    candidates = conn.execute(text(f'''
                         SELECT s."Recorder", s."Nomenklatura_Key"
                         FROM "{schema}"."AccumulationRegister_ZakazyKlientov" s
                         JOIN "{schema}"."Document_ZakazKlienta" d ON d."Ref_Key" = s."Recorder"
                         JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key" = s."Nomenklatura_Key"
                         WHERE d."Posted" AND NOT s.is_deleted_or_empty AND s."Zakazano" <> 0
                           AND s."Recorder_Type" = 'Document_ЗаказКлиента'
-                        LIMIT 1''')).one()
+                          AND NOT d."DeletionMark"
+                        ORDER BY d."Date" DESC, s."Recorder", s."Nomenklatura_Key"''')).all()
+                excluded = os.environ.get('ONECDC_LIVE_EXCLUDE_ORDER')
+                candidate = next((row for row in candidates if str(row[0]) != excluded), None)
+                assert candidate is not None, 'No posted sales order with active movements in the test data'
                 document = f"Document_ЗаказКлиента(guid'{candidate[0]}')"
                 catalog = f"Catalog_Номенклатура(guid'{candidate[1]}')"
                 old_code = remember(catalog, 'Code')
@@ -97,16 +102,18 @@ def test_live_odata_traffic_updates_marts():
                     repl.run_once(notify_changes=False)
                     assert not repl.changes.failed_objects
                     ran = [mart.run_once() for mart in marts]
-                    for mart in marts:
+                    for mart, module in zip(marts, (zakazy_klientov, zakazy_klientov_grouped), strict=True):
                         name = mart.destination[1]
+                        expected = module.source_query(schema)
                         columns = ', '.join('"' + c['name'] + '"' for c in
                                             inspect(engine).get_columns(name, schema=schema))
                         with engine.connect() as conn:
                             differences = conn.execute(text(f'''
+                                WITH expected AS ({expected})
                                 (SELECT {columns} FROM "{schema}"."{name}"
-                                 EXCEPT ALL SELECT {columns} FROM "{schema}"."{name}_view")
+                                 EXCEPT ALL SELECT {columns} FROM expected)
                                 UNION ALL
-                                (SELECT {columns} FROM "{schema}"."{name}_view"
+                                (SELECT {columns} FROM expected
                                  EXCEPT ALL SELECT {columns} FROM "{schema}"."{name}")
                             ''')).all()
                         assert not differences, f'{label}: {name}: {differences[:3]}'
