@@ -207,6 +207,7 @@ class MetadataObject(UserDict):
 
 
     def get_column_types(self) -> dict[str, Any]:
+        """Вернуть SQLAlchemy-типы для полей объекта под их исходными именами 1С."""
         return {col: type_mapping[typ] for col, typ in self.data.items()}
 
 

@@ -69,14 +69,13 @@ def test_the_shipped_examples_build_their_sql_the_same_way(db):
     context = _Context(db.engine, db.schema)
     context.destination = (db.schema, 'example')
 
-    texts = [zakazy_klientov.ddl(context), zakazy_klientov.rebuild_blocks_sql(context),
-             zakazy_klientov_grouped.ddl(context),
+    texts = [zakazy_klientov.ddl(context), zakazy_klientov.source_query(db.schema),
+             zakazy_klientov.rebuild_blocks_sql(context), zakazy_klientov_grouped.ddl(context),
+             zakazy_klientov_grouped.source_query(db.schema),
              zakazy_klientov_grouped.groups_to_handle_sql(context),
              zakazy_klientov_grouped.rebuild_blocks_sql(context)]
     # У примеров для ClickHouse — их SQL к PostgreSQL; SQL к ClickHouse схему не берёт.
-    texts += [zakazy_klientov_clickhouse.postgres_ddl(context),
-              zakazy_klientov_clickhouse.rebuild_blocks_sql(context),
-              zakazy_klientov_grouped_clickhouse.postgres_ddl(context),
+    texts += [zakazy_klientov_clickhouse.rebuild_blocks_sql(context),
               zakazy_klientov_grouped_clickhouse.postgres_months_sql(context)]
 
     for sql in texts:
@@ -84,6 +83,12 @@ def test_the_shipped_examples_build_their_sql_the_same_way(db):
         assert '{' not in sql, 'остался маркер или неудвоенная скобка'
     # Окно осталось параметром, а не уехало в текст.
     assert ':last_run_at' in zakazy_klientov_grouped.groups_to_handle_sql(context)
+
+    for module in (zakazy_klientov_clickhouse, zakazy_klientov_grouped_clickhouse):
+        sql = module.source_query('onecdc_pg')
+        assert '`onecdc_pg`.`AccumulationRegister_ZakazyKlientov`' in sql
+        assert sql.lstrip().startswith('SELECT')
+        assert '{' not in sql
 
 
 @pytest.mark.parametrize("value", ['on"ecdc', 'one\ncdc', 'onecdc\t;', 'щ' * 32])

@@ -2,8 +2,8 @@
 Витрина строк регистра «Заказы клиентов» в ClickHouse: тот же расчёт, что в zakazy_klientov.py,
 но результат записывается в ClickHouse.
 
-Репликатор по-прежнему пишет в PostgreSQL, и представление с соединениями живёт там же. ClickHouse
-читает его сам, через базу с движком PostgreSQL: данные идут с сервера на сервер, минуя Python.
+Репликатор по-прежнему пишет в PostgreSQL. ClickHouse выполняет source_query сам, читая исходные
+таблицы через базу с движком PostgreSQL: данные идут с сервера на сервер, минуя Python.
 Такую базу один раз создаёт администратор ClickHouse. Пароль PostgreSQL хранится в именованной
 коллекции ClickHouse и в SHOW CREATE не виден; onecdc его не знает:
 
@@ -12,16 +12,14 @@
         user = 'clickhouse_reader', password = '...';
     CREATE DATABASE onecdc_pg ENGINE = PostgreSQL(onecdc_pg);
 
-schema — схема репликатора (ONECDC_DB_SCHEMA). Пользователю нужно право SELECT на её таблицы
-и представления. Пояс времени сессии PostgreSQL должен совпадать с поясом сервера ClickHouse:
+schema — схема репликатора (ONECDC_DB_SCHEMA). Пользователю нужно право SELECT на её таблицы.
+Пояс времени сессии PostgreSQL должен совпадать с поясом сервера ClickHouse:
 timestamptz приходит в ClickHouse без пояса, и окно merged_on > last_run_at сравнивается в нём.
 
 В остальном обработчик повторяет zakazy_klientov.py:
 
-1) Источник — то же представление, только читается через базу onecdc_pg: source_table_name
-   и source_schema. Условие окна то же: UNION ALL по merged_on каждого источника. ClickHouse не
-   передаёт в PostgreSQL IN с подзапросом, и dbmerge выполняет подзапрос сам, а в PostgreSQL отдаёт
-   готовый список ключей. Поэтому из PostgreSQL читаются только изменившиеся строки.
+1) Источник — SELECT в диалекте ClickHouse. Условие окна то же: UNION ALL по merged_on каждого
+   источника. Соединения и IN с подзапросом выполняются в ClickHouse, а не в PostgreSQL.
 
 2) Подключение к ClickHouse передаётся в конструктор: MartHandler получает PostgreSQL engine для чтения источников
    (context.engine). Адрес и пароль ClickHouse в этом файле не пишутся: engine создаёт runner_marts.py
@@ -35,36 +33,27 @@ timestamptz приходит в ClickHouse без пояса, и окно merged
 from sqlalchemy import Engine, and_, select, text, tuple_, union_all
 from dbmerge import MartContext, MartHandler, dbmerge
 
+from .zakazy_klientov import rebuild_blocks_sql
 
 
-def postgres_ddl(context: MartContext) -> str:
-    """Представление-источник и индексы под него в PostgreSQL — те же, что в zakazy_klientov.py."""
-    schema = context.destination[0] or 'public'
+def source_query(source_database: str) -> str:
     return f"""
-CREATE OR REPLACE VIEW "{schema}"."ZakazyKlientovClickHouse_view"
-AS
-(
 SELECT
-	s."Recorder",
-	s."Recorder_Type",
-	s."LineNumber",
-	s."Period",
-	s."Zakazano" * (NOT s."is_deleted_or_empty")::int * --обнулим значение для удаленных строк
-		(CASE WHEN s."RecordType"='Receipt' THEN 1 ELSE -1 END) --проверим тип операции + или -
-			"Zakazano",
-	n."Code" "Artikul",
-	s."merged_on",
-	n."merged_on" "Nomenklatura_merged_on",
-	s."is_deleted_or_empty"
-FROM "{schema}"."AccumulationRegister_ZakazyKlientov" s
-LEFT JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key"=s."Nomenklatura_Key"
-);
-
-CREATE INDEX IF NOT EXISTS "ix_AccumulationRegister_ZakazyKlientov_Nomenklatura_Key" ON
-	"{schema}"."AccumulationRegister_ZakazyKlientov" USING btree ("Nomenklatura_Key");
-
-CREATE INDEX IF NOT EXISTS "ix_AccumulationRegister_ZakazyKlientov_Period" ON
-	"{schema}"."AccumulationRegister_ZakazyKlientov" USING btree ("Period");
+	s.Recorder AS Recorder,
+	s.Recorder_Type AS Recorder_Type,
+	s.LineNumber AS LineNumber,
+	s.Period AS Period,
+	toDecimal64(s.Zakazano, 3) * if(s.is_deleted_or_empty, 0, 1) *
+		if(s.RecordType = 'Receipt', 1, -1) AS Zakazano,
+	n.Code AS Artikul,
+	s.merged_on AS merged_on,
+	n.merged_on AS Nomenklatura_merged_on,
+	s.is_deleted_or_empty AS is_deleted_or_empty
+FROM `{source_database}`.`AccumulationRegister_ZakazyKlientov` AS s
+LEFT JOIN (
+	SELECT Ref_Key, toNullable(Code) AS Code, toNullable(merged_on) AS merged_on
+	FROM `{source_database}`.`Catalog_Nomenklatura`
+) AS n ON n.Ref_Key = s.Nomenklatura_Key
 """
 
 
@@ -94,25 +83,8 @@ ORDER BY (Recorder, Recorder_Type, LineNumber)
 """
 
 
-def rebuild_blocks_sql(context: MartContext) -> str:
-    """Месяцы с движениями регистра в хронологическом порядке, как в zakazy_klientov.py."""
-    schema = context.destination[0] or 'public'
-    return f"""
-SELECT DISTINCT to_char(date_trunc('month', "Period"), 'YYYY-MM') AS label,
-       date_trunc('month', "Period")::date AS begins,
-       (date_trunc('month', "Period") + interval '1 month')::date AS ends
-  FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
- WHERE "Period" IS NOT NULL
-UNION ALL
-SELECT '0000-00' AS label, NULL::date AS begins, NULL::date AS ends
- WHERE EXISTS (SELECT 1 FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
-                WHERE "Period" IS NULL)
- ORDER BY label
-"""
-
-
 class ZakazyKlientovClickHouse(MartHandler):
-    # Таблицы PostgreSQL, которые читает представление (см. zakazy_klientov.py).
+    # Таблицы PostgreSQL, которые читает source_query.
     sources = ["AccumulationRegister_ZakazyKlientov", "Catalog_Nomenklatura"]
 
     def __init__(self, engine: Engine, clickhouse: Engine, source_database: str,
@@ -130,7 +102,6 @@ class ZakazyKlientovClickHouse(MartHandler):
         self.database = database or clickhouse.url.database or 'default'
 
     def setup(self, context: MartContext) -> None:
-        self.execute(context, postgres_ddl(context))
         with self.clickhouse.begin() as conn:
             conn.execute(text(clickhouse_ddl(self.database)))
 
@@ -142,8 +113,7 @@ class ZakazyKlientovClickHouse(MartHandler):
 
             with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=self.database,
-                         source_table_name="ZakazyKlientovClickHouse_view",
-                         source_schema=self.source_database) as merge:
+                         source_query=source_query(self.source_database)) as merge:
                 period = merge.source_table.c["Period"]
                 # Пустые наборы регистра тоже представлены строками: Period у них NULL.
                 # Отдельная метка сортируется до месяцев и поддерживает resume.
@@ -157,22 +127,19 @@ class ZakazyKlientovClickHouse(MartHandler):
     def process_changes(self, context: MartContext) -> None:
         with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=self.database,
-                     source_table_name="ZakazyKlientovClickHouse_view",
-                     source_schema=self.source_database) as merge:
+                     source_query=source_query(self.source_database)) as merge:
 
-            # Окно — как в zakazy_klientov.py: ветка UNION ALL на каждый источник. Каждая ветка
-            # сравнивает колонку с константой, такое условие ClickHouse передаёт в PostgreSQL,
-            # и тот идёт по индексу merged_on. Ключи из веток dbmerge подставляет в условие
-            # списком, и по ним из PostgreSQL читаются только изменившиеся строки.
-            changed = merge.source_table
-            row_key = (changed.c["Recorder"], changed.c["Recorder_Type"], changed.c["LineNumber"])
+            # Одна ветка на каждый источник, как в PostgreSQL-варианте.
+            names = ("Recorder", "Recorder_Type", "LineNumber")
+            changed = merge.source_table.alias('changed')
+            row_key = tuple(changed.c[name] for name in names)
 
             changed_by_register = select(*row_key).where(
                 changed.c["merged_on"] > context.watermark)
             changed_by_nomenklatura = select(*row_key).where(
                 changed.c["Nomenklatura_merged_on"] > context.watermark)
 
-            merge.exec(source_condition=tuple_(*row_key).in_(
+            merge.exec(source_condition=tuple_(*(merge.source_table.c[name] for name in names)).in_(
                 union_all(changed_by_register, changed_by_nomenklatura)))
 
         context.logger.info(

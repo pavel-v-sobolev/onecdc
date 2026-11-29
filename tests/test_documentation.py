@@ -33,13 +33,15 @@ def _documented_signature(text: str, cls: str) -> list[str]:
     """Имена параметров из блока ```python Cls( … ) ``` в документации."""
     block = re.search(rf'```python\n{cls}\((.*?)\n\)\n```', text, re.S)
     assert block, f'в README_API нет блока с сигнатурой {cls}'
-    return re.findall(r'^\s{4}(\w+)\s*[:=]', block.group(1), re.M)
+    return re.findall(r'^ {4}(\w+)[ \t]*[:,=]', block.group(1), re.M)
 
 
-@pytest.mark.parametrize("cls", [Replicator])
+@pytest.mark.parametrize("cls", [Replicator, HandlerLoop, FullLoadCron])
 def test_the_documented_constructor_matches_the_code(cls):
     documented = _documented_signature((ROOT / 'README_API.md').read_text(), cls.__name__)
-    actual = [name for name in inspect.signature(cls.__init__).parameters if name != 'self']
+    # HandlerLoop.write_tracker — служебный параметр, упомянутый отдельно от примера.
+    omitted = {'self', 'write_tracker'} if cls is HandlerLoop else {'self'}
+    actual = [name for name in inspect.signature(cls.__init__).parameters if name not in omitted]
 
     assert documented == actual, 'порядок и состав параметров разошлись с кодом'
 

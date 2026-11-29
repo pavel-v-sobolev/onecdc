@@ -95,6 +95,7 @@ def test_live_1c_with_dbmerge_tracker(contour_name):
                           f'journal_operations={len(operations)}')
 
                 from config.handlers import ZakazyKlientov, ZakazyKlientovGrouped
+                from config.handlers import zakazy_klientov, zakazy_klientov_grouped
                 from dbmerge import reset_stop
                 tables = set(inspect(engine).get_table_names(schema=schema))
                 if contour_name == 'trade_demo1':
@@ -108,7 +109,8 @@ def test_live_1c_with_dbmerge_tracker(contour_name):
                     assert required <= tables
                 reset_stop()
                 try:
-                    for cls in (ZakazyKlientov, ZakazyKlientovGrouped):
+                    for cls, module in ((ZakazyKlientov, zakazy_klientov),
+                                        (ZakazyKlientovGrouped, zakazy_klientov_grouped)):
                         if not set(cls.sources) <= tables:
                             print(f'{contour_name}: {cls.__name__} not exercised; '
                                   f'missing sources: {sorted(set(cls.sources) - tables)}')
@@ -122,7 +124,7 @@ def test_live_1c_with_dbmerge_tracker(contour_name):
                                 f'FROM "{schema}"."{cls.__name__}"')).one()
                             expected = conn.execute(text(
                                 f'SELECT count(*), sum("Zakazano") '
-                                f'FROM "{schema}"."{cls.__name__}_view"')).one()
+                                 f'FROM ({module.source_query(schema)}) AS expected')).one()
                         assert actual == expected
                         assert not mart.run_once(), 'no source changes: mart should stay idle'
                         print(f'{contour_name}: {cls.__name__} rebuild passed, '

@@ -3,6 +3,29 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/).
 
+## [2.1.0] — 2026-11-29
+
+**Перед обновлением dbmerge с 2.5.x–2.7.0 на 2.7.1 или новее** остановите старые процессы
+витрин и дождитесь окончания их проходов. Версии используют разные записи аренды и не
+блокируют друг друга. Миграция схемы не нужна; отметки прогресса и состояние пересборки
+сохраняются. Подробности — в [MARTS.md](https://github.com/pavel-v-sobolev/onecdc/blob/v2.1.0/MARTS.md).
+
+### Changed
+- Все четыре примера витрин PostgreSQL и ClickHouse передают `SELECT` через `source_query`
+  при пересборке и при обработке изменений. SQL-представления больше не создаются;
+  существующие представления не удаляются. В варианте ClickHouse соединения выполняются
+  на его стороне, поэтому объём чтения из PostgreSQL может измениться.
+- Минимальная версия dbmerge — 2.7.0; в `uv.lock` зафиксирована 2.7.2.
+- Удалён пример `orders_by_customer.py`; `config/runner_marts.py` запускает построчную и
+  агрегатную PostgreSQL-витрины заказов клиентов.
+- Уточнены руководства и документация `Replicator`, `HandlerLoop` и `FullLoadCron`.
+
+### Fixed
+- `Replicator.close()` останавливает фоновые потоки отслеживания записи и полной выгрузки.
+  Переданные приложением engine и tracker остаются в его владении.
+- В составном поле значение перечисления (например, `ОбменОтключен`) остаётся текстом,
+  а соседняя GUID-колонка получает `NULL`.
+
 ## [2.0.0] — 2026-11-16
 
 **Перед обновлением с 1.x:** удалён beta-адаптер `onecdc.run_mart`, изменён
@@ -919,6 +942,8 @@
   приходит транзитом через `dbmerge` и на каждом merge пишет INFO о диалекте и транзакционном DDL.
   Логгер самого `dbmerge` не трогается. Если логирование настроило приложение, уровни не меняются.
 
+[2.1.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.1.0
+[2.0.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.0.0
 [1.2.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v1.2.0
 [1.1.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v1.1.0
 [1.0.2]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v1.0.2
