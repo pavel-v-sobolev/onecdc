@@ -60,7 +60,8 @@ python -m onecdc     # то же самое
 | `ONECDC_LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
 | `ONECDC_LOG_RETENTION_DAYS` | `30` | сколько суток держать журнал загрузок (`onecdc_replicator_log`); `0` — хранить всё |
 | `ONECDC_RUNNER` | `/config/runner.py` | **только в контейнере**: путь к собственному скрипту запуска |
-| `ONECDC_CLICKHOUSE_URL` | — | **только при включении блока ClickHouse в `runner.py`**: адрес для примеров витрин, `clickhousedb://user:pass@host:8123/db`. Команда `onecdc` его не читает |
+| `ONECDC_CLICKHOUSE_URL` | — | адрес для примеров витрин, `clickhousedb://user:pass@host:8123/db`; используется блоком ClickHouse в `runner.py` и при отдельном запуске витрин ClickHouse. Команда `onecdc` его не читает |
+| `ONECDC_CLICKHOUSE_SOURCE_DATABASE` | `onecdc_pg` | имя базы ClickHouse с движком PostgreSQL при отдельном запуске витрин ClickHouse |
 
 `ONECDC_DB_TEMP_SCHEMA` позволяет хранить таблицы ключей отдельно от таблиц данных. Это упрощает
 поиск таблиц, оставшихся после аварийной остановки процесса. На промежуточную таблицу merge эта настройка не влияет:

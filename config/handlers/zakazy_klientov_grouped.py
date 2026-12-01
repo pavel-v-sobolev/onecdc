@@ -1,50 +1,84 @@
-"""
-Витрина с другим ключом: агрегат по (Номер документа, Год, Артикул), а не по строкам регистра.
-Второй пример: как та же схема работает, когда ключ витрины не совпадает с ключом источника.
+"""Витрина PostgreSQL по (Номер документа, Год, Артикул).
 
-Ключ группы здесь составной — (Number, Year). Это меняет две вещи: запрос «что пересобрать» отдаёт
-две колонки, а фильтры собираются row-value сравнением `tuple_(a, b).in_(...)`.
+raw_changes находит изменившиеся Ref_Key. Затем changed_keys через два JOIN с документами
+раскрывает их до всех Ref_Key затронутых групп. Регистр отбирается по Recorder до обогащения
+и агрегации. Движения без документа образуют группу ('', 0) с месяцем 0001-01-01.
 
-Ключ группы вычисляется по данным документа: Number — его номер, Year — год из даты.
-Поэтому изменение документа может перенести строки в другую группу. Например, после загрузки
-документа строки переходят из группы с подставными значениями в группу с настоящими номером
-и годом; при изменении года — из (N, 2025) в (N, 2026). Источник показывает новую группу,
-но уже не содержит прежнюю, поэтому одного чтения источника для очистки витрины недостаточно.
+Прежние группы ищутся отдельно по Recorder_Keys и ограничивают удаление, но не попадают в
+запрос данных. При изменении только номенклатуры прежний артикул не удаляется. Пересборка
+заменяет месяцы целиком, в том числе месяцы, которые остались только в витрине.
 
-Поэтому витрина хранит колонки-массивы "*_Keys": GUID-ы объектов 1С, из которых собрана строка.
-По GUID изменившихся объектов обработчик находит их прежние группы в массивах витрины
-и текущие группы в построчном запросе. Затем он пересобирает оба набора: группы,
-в которых больше нет строк, удаляются.
-
-Расчёт разделён на два запроса:
-  1) rows_query — построчный: все JOIN'ы описаны один раз, каждый источник отдаёт свой merged_on
-     отдельной колонкой, ссылки на источники выходят наружу как есть;
-  2) source_query — агрегат поверх него, источник merge; здесь же ссылки сворачиваются в массивы.
-
-Соединения — LEFT, потому что объекты 1С поступают в обмене независимо: движения регистра могут
-поступить раньше своего документа или номенклатуры. INNER JOIN спрятал бы такие строки до прибытия
-документа; LEFT показывает их сразу, ценой NULL в ключе группы — отсюда COALESCE ниже.
-
-Пересборка нарезана по месяцам (см. rebuild), и месяц витрина хранит своей колонкой "Period" —
-иначе блоку пришлось бы отбирать группы, а так он просто заменяет месяц целиком. Месяц берётся из
-даты документа, из которой берётся и Year: тогда у группы он ровно один, и блок её не разрежет.
-От периода движения он может отличаться, и в ключ группировки не входит — в агрегате берётся
-MAX(), чтобы зерно группы осталось прежним.
-
-Во время длительной пересборки дата документа может измениться и группа перейдёт в месяц,
-блок которого уже обработан. Такие изменения учитывает инкремент между блоками: массивы
-"*_Keys" позволяют найти прежнюю группу документа и удалить её, если она опустела.
+Прямой запуск выполняет одну пересборку. Нужен ONECDC_DB_URL; ONECDC_DB_SCHEMA
+задаёт схему источников, витрины и трекера.
 """
 
-from sqlalchemy import text, tuple_
+import logging
+import os
 
-from dbmerge import MartContext, MartHandler, dbmerge
+from dbmerge import MartContext, MartHandler, MergeTracker, dbmerge
+from sqlalchemy import create_engine, text, tuple_
 
 
+DOCUMENTS_SQL = """documents AS NOT MATERIALIZED (
+    SELECT "Ref_Key", "Number", "Date"
+    FROM "{schema}"."Document_ZakazKlienta"
+),
+"""
 
-def rows_query(schema: str | None) -> str:
-    schema = schema or 'public'
-    return f"""
+RAW_CHANGES_SQL = """raw_changes AS (
+    SELECT "Recorder" AS "Ref_Key", "Recorder_Type"
+    FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
+    WHERE merged_on > :last_run_at
+    UNION ALL
+    SELECT "Ref_Key", 'Document_ЗаказКлиента' AS "Recorder_Type"
+    FROM "{schema}"."Document_ZakazKlienta"
+    WHERE merged_on > :last_run_at
+    UNION ALL
+    SELECT "Recorder" AS "Ref_Key", "Recorder_Type"
+    FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
+    WHERE "Nomenklatura_Key" IN (
+        SELECT "Ref_Key" FROM "{schema}"."Catalog_Nomenklatura"
+        WHERE merged_on > :last_run_at
+    )
+),
+"""
+
+# Первый JOIN определяет затронутые группы, второй возвращает все ключи этих групп.
+CHANGED_KEYS_SQL = """affected_groups AS (
+    SELECT DISTINCT COALESCE(z."Number", '') AS "Number",
+           COALESCE(EXTRACT(YEAR FROM z."Date")::int, 0) AS "Year"
+    FROM raw_changes AS k
+    LEFT JOIN documents AS z ON z."Ref_Key" = k."Ref_Key" AND k."Recorder_Type" = 'Document_ЗаказКлиента'
+), changed_keys AS (
+    SELECT DISTINCT z."Ref_Key"
+    FROM affected_groups AS a
+    INNER JOIN documents AS z
+        ON z."Number" = a."Number" AND COALESCE(EXTRACT(YEAR FROM z."Date")::int, 0) = a."Year"
+    UNION ALL
+    -- NULL-номер группируется как '', но обычный JOIN оставляем по исходному Number.
+    SELECT z."Ref_Key"
+    FROM documents AS z
+    WHERE z."Number" IS NULL AND COALESCE(EXTRACT(YEAR FROM z."Date")::int, 0) IN (
+        SELECT "Year" FROM affected_groups WHERE "Number" = ''
+    )
+),
+"""
+
+INCREMENT_REGISTER_FILTER = """(
+        "Recorder_Type" = 'Document_ЗаказКлиента'
+        AND "Recorder" IN (SELECT "Ref_Key" FROM changed_keys)
+    ) OR (
+        ('', 0) IN (SELECT "Number", "Year" FROM affected_groups)
+        AND ("Recorder_Type" <> 'Document_ЗаказКлиента'
+             OR "Recorder" NOT IN (SELECT "Ref_Key" FROM documents))
+    )"""
+
+SOURCE_SQL = """register AS (
+    SELECT "Recorder", "Recorder_Type", "Nomenklatura_Key", "Zakazano", "is_deleted_or_empty",
+           "RecordType", merged_on
+    FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
+    WHERE {register_filter}
+), enriched AS (
 SELECT
 	COALESCE(z."Number",'') "Number",
 	COALESCE(EXTRACT(YEAR FROM z."Date")::int, 0) "Year",
@@ -53,26 +87,13 @@ SELECT
 		(CASE WHEN s."RecordType"='Receipt' THEN 1 ELSE -1 END) --проверим тип операции + или -
 			"Zakazano",
 	s."merged_on",
-	z."merged_on" "ZakazKlienta_merged_on",
-	n."merged_on" "Nomenklatura_merged_on",
-	--Месяц, по которому нарезана пересборка. Берётся из даты ДОКУМЕНТА, а не из периода движения:
-	--Year в ключе группы берётся оттуда же, поэтому у группы месяц ровно один. Периодов движения у
-	--одной группы может быть несколько, и блок разрезал бы её пополам.
-	--Дата не доехала — та же заглушка, что у Number и Year: своя группа, свой блок.
 	COALESCE(date_trunc('month', z."Date")::date, DATE '0001-01-01') "Period",
-	--Ссылки на источники: ниже они сворачиваются в массивы, по которым ищутся покинутые группы.
-	--Регистратор и документ — один и тот же GUID, поэтому колонка одна на оба источника.
-	s."Recorder",
-	s."Nomenklatura_Key"
-FROM "{schema}"."AccumulationRegister_ZakazyKlientov" s
-LEFT JOIN "{schema}"."Document_ZakazKlienta" z ON z."Ref_Key" = s."Recorder" AND
+	s."Recorder"
+FROM register s
+LEFT JOIN documents z ON z."Ref_Key" = s."Recorder" AND
 	s."Recorder_Type"='Document_ЗаказКлиента'
 LEFT JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key"=s."Nomenklatura_Key"
-"""
-
-
-def source_query(schema: str | None) -> str:
-    return f"""
+)
 SELECT
 	"Number",
 	"Year",
@@ -82,21 +103,16 @@ SELECT
 	--двумя месяцами разъехалась бы на две строки с одинаковым первичным ключом.
 	MAX("Period") "Period",
 	MAX("merged_on") "merged_on",
-	--Массивы собираются по всей группе, а не по одной строке: если строку удалят, группа должна
-	--достаться остальным. array_agg(DISTINCT ...) сортирует, поэтому массив стабилен и не даёт
-	--ложных UPDATE. FILTER отсекает NULL, COALESCE подставляет пустой массив.
-	COALESCE(array_agg(DISTINCT "Recorder") FILTER (WHERE "Recorder" IS NOT NULL),
-		ARRAY[]::uuid[]) "Recorder_Keys",
-	COALESCE(array_agg(DISTINCT "Nomenklatura_Key") FILTER (WHERE "Nomenklatura_Key" IS NOT NULL),
-		ARRAY[]::uuid[]) "Nomenklatura_Keys"
-FROM ({rows_query(schema)}) AS source_rows
+	array_agg(DISTINCT "Recorder" ORDER BY "Recorder") "Recorder_Keys"
+FROM enriched
 GROUP BY "Number","Year","Artikul"
 """
 
+INCREMENT_SOURCE_SQL = 'WITH ' + DOCUMENTS_SQL + RAW_CHANGES_SQL + CHANGED_KEYS_SQL + SOURCE_SQL.replace(
+    '{register_filter}', INCREMENT_REGISTER_FILTER)
+REBUILD_SOURCE_SQL = 'WITH ' + DOCUMENTS_SQL + SOURCE_SQL.replace('{register_filter}', 'TRUE')
 
-def ddl(context: MartContext) -> str:
-    schema = context.destination[0] or 'public'
-    return f"""
+POSTGRES_DDL = """
 CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientovGrouped" (
 	"Number" varchar,
 	"Year" int4,
@@ -105,7 +121,6 @@ CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientovGrouped" (
 	"Period" date,
 	"merged_on" timestamptz,
 	"Recorder_Keys" uuid[],
-	"Nomenklatura_Keys" uuid[],
 	CONSTRAINT "ZakazyKlientovGrouped_pkey"
 		PRIMARY KEY ("Number", "Year", "Artikul")
 );
@@ -113,18 +128,18 @@ CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientovGrouped" (
 CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientovGrouped_merged_on" ON
 	"{schema}"."ZakazyKlientovGrouped" USING btree (merged_on);
 
--- GIN на каждый массив: под запрос «какие группы породил вот этот набор GUID-ов» (оператор &&).
+-- GIN для поиска прежних групп по массиву ключей регистраторов (оператор &&).
 -- Btree тут не работает: ищем не по значению массива, а по вхождению элемента.
 CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientovGrouped_Recorder_Keys" ON
 	"{schema}"."ZakazyKlientovGrouped" USING gin ("Recorder_Keys");
 
-CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientovGrouped_Nomenklatura_Keys" ON
-	"{schema}"."ZakazyKlientovGrouped" USING gin ("Nomenklatura_Keys");
-
--- Индекс под source_condition: агрегат фильтруется по ключу группы, а Number приходит
--- из документа.
+-- Индексы для раскрытия затронутых групп до ключей документов.
 CREATE INDEX IF NOT EXISTS "ix_Document_ZakazKlienta_Number" ON
 	"{schema}"."Document_ZakazKlienta" USING btree ("Number");
+
+CREATE INDEX IF NOT EXISTS "ix_Document_ZakazKlienta_Year_Number"
+    ON "{schema}"."Document_ZakazKlienta"
+       ((COALESCE(EXTRACT(YEAR FROM "Date")::int, 0)), (COALESCE("Number", '')));
 
 -- Индекс по колонке соединения со справочником. Репликатор такие индексы не создаёт — он заводит
 -- только merged_on, а что с чем соединяется, знает витрина, а не он.
@@ -137,64 +152,21 @@ CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientovGrouped_Period" ON
 """
 
 
-def groups_to_handle_sql(context: MartContext) -> str:
-    """
-    Группы, которые надо пересчитать за окно (:last_run_at — конец прошлого прогона):
-    PREVIOUS — что изменившиеся объекты давали раньше, CURRENT — что дают сейчас.
-
-    Две тонкости, из-за которых половины записаны по-разному:
-      - в PREVIOUS оба условия на одной таблице, там OR работает через индексы; в CURRENT они на
-        разных таблицах соединения, и OR пришлось бы проверять уже после JOIN'а — поэтому UNION ALL;
-      - набор изменившегося подставляется через ARRAY(SELECT ...), а не IN (SELECT ...): под OR
-        IN-подзапрос не позволяет планировщику использовать индексы.
-
-    Окно приходит параметром `:last_run_at` — его связывает вызывающий (см. handle).
-    """
-    schema = context.destination[0] or 'public'
-    return f"""
-WITH changed_recorders AS (
-    SELECT DISTINCT "Recorder" AS id
-      FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
-     WHERE "merged_on" > :last_run_at
-    UNION
-    SELECT "Ref_Key" FROM "{schema}"."Document_ZakazKlienta"
-     WHERE "merged_on" > :last_run_at
-),
-changed_nomenklatura AS (
-    SELECT "Ref_Key" AS id FROM "{schema}"."Catalog_Nomenklatura"
-     WHERE "merged_on" > :last_run_at
-), source_rows AS NOT MATERIALIZED ({rows_query(schema)})
-
--- PREVIOUS: группы, которые изменившиеся объекты давали раньше
+PREVIOUS_GROUPS_SQL = """
 SELECT "Number", "Year" FROM "{schema}"."ZakazyKlientovGrouped"
- WHERE "Recorder_Keys" && ARRAY(SELECT id FROM changed_recorders)
-    OR "Nomenklatura_Keys" && ARRAY(SELECT id FROM changed_nomenklatura)
-
-UNION ALL
-
--- CURRENT: группы, которые они дают сейчас
-SELECT "Number", "Year" FROM source_rows
- WHERE "merged_on" > :last_run_at
-UNION ALL
-SELECT "Number", "Year" FROM source_rows
- WHERE "ZakazKlienta_merged_on" > :last_run_at
-UNION ALL
-SELECT "Number", "Year" FROM source_rows
- WHERE "Nomenklatura_merged_on" > :last_run_at
+ WHERE "Recorder_Keys" && ARRAY(
+    SELECT "Ref_Key" FROM "{schema}"."Document_ZakazKlienta"
+    WHERE merged_on > :last_run_at
+ )
 """
 
 
-def rebuild_blocks_sql(context: MartContext) -> str:
-    """
-    Сформировать список месяцев для пересборки по источнику и текущей витрине.
-
-    Месяц, удалённый из источника, всё ещё может присутствовать в витрине. Включение обоих
-    источников позволяет запустить блок и очистить такой месяц. Метки YYYY-MM сортируются
-    хронологически при обычном строковом сравнении.
-    """
-    schema = context.destination[0] or 'public'
-    return f"""
-SELECT DISTINCT "Period" FROM ({rows_query(schema)}) AS source_rows
+# Месяцы, оставшиеся только в витрине, тоже пересобираем, чтобы убрать старые строки.
+REBUILD_BLOCKS_SQL = """
+SELECT COALESCE(date_trunc('month', z."Date")::date, DATE '0001-01-01') AS "Period"
+FROM "{schema}"."AccumulationRegister_ZakazyKlientov" AS s
+LEFT JOIN "{schema}"."Document_ZakazKlienta" AS z
+    ON z."Ref_Key" = s."Recorder" AND s."Recorder_Type" = 'Document_ЗаказКлиента'
 UNION
 SELECT DISTINCT "Period" FROM "{schema}"."ZakazyKlientovGrouped"
 ORDER BY 1
@@ -215,7 +187,7 @@ class ZakazyKlientovGrouped(MartHandler):
                          sources=[(schema, name) for name in self.sources], **lease_kwargs)
 
     def setup(self, context: MartContext) -> None:
-        self.execute(context, ddl(context))
+        self.execute(context, POSTGRES_DDL.format(schema=context.destination[0] or 'public'))
 
     def rebuild(self, context: MartContext):
         """
@@ -225,17 +197,18 @@ class ZakazyKlientovGrouped(MartHandler):
         только затронутые группы, поэтому она не заменяет полную сверку месяца.
 
         Если дата документа изменилась, группа может перейти в другой месяц. Изменения уже
-        обработанных месяцев учитываются между блоками: по массивам *_Keys обработчик находит
-        прежнюю и новую группы.
+        обработанных месяцев учитываются между блоками: прежние группы находятся по Recorder_Keys.
         """
-        for (period,) in self.query(context, rebuild_blocks_sql(context)):
+        schema = context.destination[0] or 'public'
+        source = REBUILD_SOURCE_SQL.format(schema=schema)
+        for (period,) in self.query(context, REBUILD_BLOCKS_SQL.format(schema=schema)):
             label = period.strftime('%Y-%m')
             if context.rebuild_from and label <= context.rebuild_from:
                 continue                  # этот месяц уже посчитан до перезапуска процесса
 
             with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=context.destination[0],
-                         source_query=source_query(context.destination[0]), delete_mode='delete') as merge:
+                         source_query=source, delete_mode='delete') as merge:
                 merge.exec(source_condition=merge.source_table.c["Period"] == period,
                            delete_condition=merge.table.c["Period"] == period)
 
@@ -243,27 +216,34 @@ class ZakazyKlientovGrouped(MartHandler):
             yield label
 
     def process_changes(self, context: MartContext) -> None:
-        # Выборка групп уходит в запрос dbmerge дважды, поэтому её не выполняют, а готовят:
-        # text() с окном, связанным как обычный параметр.
-        groups_to_handle = text(groups_to_handle_sql(context)).bindparams(
-            last_run_at=context.watermark)
+        schema = context.destination[0] or 'public'
+        source = text(INCREMENT_SOURCE_SQL.format(schema=schema)).bindparams(last_run_at=context.watermark)
+        previous = text(PREVIOUS_GROUPS_SQL.format(schema=schema)).bindparams(last_run_at=context.watermark)
 
         with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=context.destination[0],
-                     source_query=source_query(context.destination[0]),
+                         source_query=source,
                      delete_mode='delete') as merge:
-            # Ключ группы составной, поэтому сравнение row-value: (Number, Year) IN (SELECT
-            # Number, Year ...). В остальном ничего не меняется по сравнению с одиночным ключом.
-            source_key = tuple_(merge.source_table.c["Number"], merge.source_table.c["Year"])
             target_key = tuple_(merge.table.c["Number"], merge.table.c["Year"])
-
-            # Берём из запроса все строки этих групп и удаляем в витрине тоже по ним, а не по
-            # содержимому staging-таблицы. Группы, из которой всё уехало, в staging нет — по нему
-            # её было бы не удалить. Удаление по ключу группы (а не по PK) заодно убирает те
-            # Artikul, что из группы выпали, в том числе при переименовании Code.
-            merge.exec(source_condition=source_key.in_(groups_to_handle),
-                       delete_condition=target_key.in_(groups_to_handle))
+            merge.exec(delete_condition=target_key.in_(previous))
 
         context.logger.info(
             f'Data Mart changes applied since {context.watermark}; '
             f'Next run will apply since {context.next_watermark}')
+
+
+def main() -> None:
+    logging.basicConfig(level=os.environ.get('ONECDC_LOG_LEVEL', 'INFO').strip().upper() or 'INFO')
+    schema = os.environ.get('ONECDC_DB_SCHEMA')
+    engine = create_engine(os.environ['ONECDC_DB_URL'], pool_pre_ping=True)
+    try:
+        with MergeTracker(engine, schema=schema) as tracker:
+            mart = ZakazyKlientovGrouped(engine, tracker=tracker, schema=schema)
+            if not mart.run_once(rebuild=True):
+                logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+    finally:
+        engine.dispose()
+
+
+if __name__ == '__main__':
+    main()

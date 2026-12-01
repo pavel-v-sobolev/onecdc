@@ -9,17 +9,19 @@
 Поэтому запрос содержит отдельную колонку merged_on для каждого источника.
 Пересчитываются строки, у которых обновился хотя бы один источник. Если проверять только
 merged_on регистра, поздняя загрузка номенклатуры не вызовет пересчёта, и артикул останется NULL.
+
+Прямой запуск выполняет одну пересборку. Нужен ONECDC_DB_URL; ONECDC_DB_SCHEMA
+задаёт схему источников, витрины и трекера.
 """
 
-from sqlalchemy import and_, select, tuple_, union_all
-from dbmerge import MartContext, MartHandler, dbmerge
+import logging
+import os
+
+from dbmerge import MartContext, MartHandler, MergeTracker, dbmerge
+from sqlalchemy import and_, create_engine, text
 
 
-
-def source_query(schema: str | None) -> str:
-    """Запрос источника для пересборки и инкрементального прохода."""
-    schema = schema or 'public'
-    return f"""
+REBUILD_SOURCE_SQL = """
 SELECT
 	s."Recorder",
 	s."Recorder_Type",
@@ -37,9 +39,20 @@ LEFT JOIN "{schema}"."Catalog_Nomenklatura" n ON n."Ref_Key"=s."Nomenklatura_Key
 """
 
 
-def ddl(context: MartContext) -> str:
-    schema = context.destination[0] or 'public'
-    return f"""
+# Каждая ветка фильтрует по merged_on одной таблицы, не по OR поверх JOIN.
+INCREMENT_SOURCE_SQL = 'WITH source_rows AS NOT MATERIALIZED (' + REBUILD_SOURCE_SQL + """)
+SELECT * FROM source_rows
+WHERE ("Recorder", "Recorder_Type", "LineNumber") IN (
+    SELECT "Recorder", "Recorder_Type", "LineNumber" FROM source_rows
+    WHERE merged_on > :last_run_at
+    UNION ALL
+    SELECT "Recorder", "Recorder_Type", "LineNumber" FROM source_rows
+    WHERE "Nomenklatura_merged_on" > :last_run_at
+)
+"""
+
+
+POSTGRES_DDL = """
 CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientov" (
 	"Recorder" uuid,
 	"Recorder_Type" varchar,
@@ -72,16 +85,8 @@ CREATE INDEX IF NOT EXISTS "ix_AccumulationRegister_ZakazyKlientov_Period" ON
 """
 
 
-def rebuild_blocks_sql(context: MartContext) -> str:
-    """
-    Сформировать запрос месяцев с движениями регистра в хронологическом порядке.
-
-    Метка YYYY-MM сохраняется для возобновления после сбоя. Строковое сравнение таких меток
-    соответствует порядку месяцев: все блоки до сохранённой метки уже обработаны.
-    Календарные вычисления выполняются в БД.
-    """
-    schema = context.destination[0] or 'public'
-    return f"""
+# Метки YYYY-MM сортируются хронологически и позволяют возобновить пересборку.
+REBUILD_BLOCKS_SQL = """
 SELECT DISTINCT to_char(date_trunc('month', "Period"), 'YYYY-MM') AS label,
        date_trunc('month', "Period")::date AS begins,
        (date_trunc('month', "Period") + interval '1 month')::date AS ends
@@ -108,7 +113,7 @@ class ZakazyKlientov(MartHandler):
                          sources=[(schema, name) for name in self.sources], **lease_kwargs)
 
     def setup(self, context: MartContext) -> None:
-        self.execute(context, ddl(context))
+        self.execute(context, POSTGRES_DDL.format(schema=context.destination[0] or 'public'))
 
     def rebuild(self, context: MartContext):
         """
@@ -121,13 +126,15 @@ class ZakazyKlientov(MartHandler):
         на месте, не оставляя копии в прежнем месяце. Удаление здесь не требуется. Для витрины
         с другим ключом нужно заменять месяц целиком; см. zakazy_klientov_grouped.py.
         """
-        for label, begin, end in self.query(context, rebuild_blocks_sql(context)):
+        schema = context.destination[0] or 'public'
+        source = REBUILD_SOURCE_SQL.format(schema=schema)
+        for label, begin, end in self.query(context, REBUILD_BLOCKS_SQL.format(schema=schema)):
             if context.rebuild_from and label <= context.rebuild_from:
                 continue                      # этот месяц уже посчитан до перезапуска процесса
 
             with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=context.destination[0],
-                         source_query=source_query(context.destination[0])) as merge:
+                         source_query=source) as merge:
                 period = merge.source_table.c["Period"]
                 # Пустые наборы регистра тоже представлены строками: Period у них NULL.
                 # Отдельная метка сортируется до месяцев и поддерживает resume.
@@ -143,60 +150,30 @@ class ZakazyKlientov(MartHandler):
         # таблиц физически не исчезают — выпавшую из набора движений репликатор помечает
         # is_deleted_or_empty и гасит ресурсы, а запрос её не фильтрует. Значит такая строка
         # поступит сюда как обычное изменение и обновит строку витрины нулём и флагом.
+        source = text(INCREMENT_SOURCE_SQL.format(schema=context.destination[0] or 'public')).bindparams(
+            last_run_at=context.watermark)
         with dbmerge(context.engine, tracker=context.tracker,
-                         lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=context.destination[0],
-                     source_query=source_query(context.destination[0])) as merge:
-
-            # Ключ витрины совпадает с ключом строки регистра, и удаления нет, поэтому единица
-            # пересчёта — строка: берём те, у которых стал свежее хоть один источник. (Там, где
-            # ключ витрины другой — например, агрегат по GROUP BY, — так нельзя: см. соседний
-            # zakazy_klientov_grouped.py, где пересчитывается группа целиком.)
-            #
-            # Обе ветви используют один запрос: логика соединений не дублируется, различаются они
-            # только колонкой в WHERE. ALL — потому что дедупликация не нужна: результат уходит
-            # в IN (...), где дубликаты не мешают.
-            changed = merge.source_table.alias('changed')
-            row_key = (changed.c["Recorder"], changed.c["Recorder_Type"], changed.c["LineNumber"])
-
-            # Нижняя граница окна берётся из контекста как есть: там всегда дата, и на первом
-            # прогоне (или пересборке) это начало времён, а не None — проверять нечего.
-            changed_by_register = select(*row_key).where(
-                changed.c["merged_on"] > context.watermark)
-            changed_by_nomenklatura = select(*row_key).where(
-                changed.c["Nomenklatura_merged_on"] > context.watermark)
-
-            changed_rows = union_all(changed_by_register, changed_by_nomenklatura)
-
-            merge.exec(
-                source_condition=tuple_(merge.source_table.c["Recorder"],
-                                        merge.source_table.c["Recorder_Type"],
-                                        merge.source_table.c["LineNumber"]).in_(changed_rows))
-
-            # Почему changed_rows собран через UNION ALL, а не одним WHERE с OR (то есть не
-            # через self.changed_since). Написать `merged_on > last_run_at OR
-            # Nomenklatura_merged_on > last_run_at` — читается лучше, но на объёме это узкое
-            # место, и дело НЕ в отсутствии
-            # индексов. Ветки такого OR живут на разных таблицах соединения, поэтому ни по одной
-            # из них нельзя отфильтровать до джойна: условие проверяется только на готовой паре и
-            # вырождается в Join Filter поверх полного соединения. BitmapOr из индексных сканов
-            # Postgres собирает охотно, но только когда все ветки OR на одной таблице, а
-            # преобразовывать OR в UNION через границу джойна он не умеет. Тип соединения тут ни
-            # при чём: замена LEFT на INNER плана не меняет.
-            #
-            # В варианте с UNION ALL в каждой ветке остаётся предикат ровно по одной базовой
-            # таблице. Такой предикат планировщик опускает внутрь запроса, в скан этой таблицы, и
-            # ветка заходит через её индекс merged_on (их заводит сам репликатор, см.
-            # DBWriter._ensure_merged_on_index). LEFT JOIN не мешает: `n.merged_on >
-            # last_run_at` для несопоставленных строк даёт NULL, предикат null-rejecting, и
-            # внешнее соединение в
-            # этой ветке схлопывается во внутреннее.
-            #
-            # Ещё два условия, без которых выигрыша не будет:
-            #  - random_page_cost под SSD (1.1 вместо дефолтных 4): иначе планировщик предпочтёт
-            #    seq scan регистра nested loop'у по индексу, и UNION ALL даст лишь ~2x вместо ~6x;
-            #  - индекс по колонке соединения со справочником (Nomenklatura_Key) — репликатор
-            #    заводит только merged_on, поэтому этот индекс создаётся в setup().
+                     lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=context.destination[0],
+                     source_query=source) as merge:
+            merge.exec()
 
         context.logger.info(
             f'Data Mart changes applied since {context.watermark}; '
             f'Next run will apply since {context.next_watermark}')
+
+
+def main() -> None:
+    logging.basicConfig(level=os.environ.get('ONECDC_LOG_LEVEL', 'INFO').strip().upper() or 'INFO')
+    schema = os.environ.get('ONECDC_DB_SCHEMA')
+    engine = create_engine(os.environ['ONECDC_DB_URL'], pool_pre_ping=True)
+    try:
+        with MergeTracker(engine, schema=schema) as tracker:
+            mart = ZakazyKlientov(engine, tracker=tracker, schema=schema)
+            if not mart.run_once(rebuild=True):
+                logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+    finally:
+        engine.dispose()
+
+
+if __name__ == '__main__':
+    main()

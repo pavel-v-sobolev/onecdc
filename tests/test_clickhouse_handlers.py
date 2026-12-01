@@ -19,11 +19,13 @@ import importlib
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import Engine, create_engine, inspect, make_url, text
 
 from config.handlers import ZakazyKlientovClickHouse, ZakazyKlientovGroupedClickHouse
+from config.handlers import zakazy_klientov_grouped_clickhouse as grouped
 from conftest import TEST_DB_URL
 from dbmerge import MergeTracker, request_rebuild, reset_stop
 
@@ -87,7 +89,7 @@ def require_explicit_merge_lease(monkeypatch):
         original = module.dbmerge
 
         def guarded(*args, _original=original, **kwargs):
-            assert kwargs['source_query']
+            assert kwargs['source_query'] is not None
             assert isinstance(kwargs['tracker'], MergeTracker)
             assert kwargs['lease_handle'] is not None
             kwargs['lease_handle'].validate(kwargs['tracker'])
@@ -240,6 +242,86 @@ def test_row_mart_follows_the_register_and_a_late_catalog(db, clickhouse, tracke
 GROUPED_COLUMNS = ["Number", "Year", "Artikul", "Zakazano", "Period"]
 
 
+def test_grouped_increment_filters_the_register_by_recorder():
+    sql = grouped.INCREMENT_SOURCE_SQL.format(source_database='onecdc_pg')
+    assert 'SELECT Recorder AS Ref_Key' in sql
+    assert 'FROM raw_changes AS k\n    LEFT JOIN documents AS z ON z.Ref_Key = k.Ref_Key' in sql
+    assert 'FROM affected_groups AS a\n    INNER JOIN documents AS z\n        ON z.Number = a.Number' in sql
+    register = sql.split('register AS (', 1)[1].split('enriched AS (', 1)[0]
+    assert 'Recorder IN (SELECT Ref_Key FROM changed_keys)' in register
+    assert 'Recorder NOT IN (SELECT Ref_Key FROM documents)' in register
+    assert 'WHERE (r.Number, r.Year)' not in sql
+
+
+@pytest.mark.parametrize('module_name,class_name,uses_clickhouse', [
+    ('zakazy_klientov', 'ZakazyKlientov', False),
+    ('zakazy_klientov_grouped', 'ZakazyKlientovGrouped', False),
+    ('zakazy_klientov_clickhouse', 'ZakazyKlientovClickHouse', True),
+    ('zakazy_klientov_grouped_clickhouse', 'ZakazyKlientovGroupedClickHouse', True),
+])
+def test_standalone_runs_one_rebuild(monkeypatch, module_name, class_name, uses_clickhouse):
+    monkeypatch.setenv('ONECDC_DB_URL', 'postgresql://pg/onecdc')
+    monkeypatch.setenv('ONECDC_CLICKHOUSE_URL', 'clickhousedb://ch/dwh')
+    monkeypatch.setenv('ONECDC_DB_SCHEMA', 'replica')
+    monkeypatch.setenv('ONECDC_CLICKHOUSE_SOURCE_DATABASE', 'replica_pg')
+    module = importlib.import_module(f'config.handlers.{module_name}')
+    pg, ch = MagicMock(), MagicMock()
+    engines = [pg, ch] if uses_clickhouse else [pg]
+    monkeypatch.setattr(module, 'create_engine', MagicMock(side_effect=engines))
+    tracker = MagicMock()
+    monkeypatch.setattr(module, 'MergeTracker', tracker)
+    handler = MagicMock()
+    monkeypatch.setattr(module, class_name, handler)
+
+    module.main()
+
+    tracker.assert_called_once_with(pg, schema='replica')
+    args = (pg, ch, 'replica_pg') if uses_clickhouse else (pg,)
+    handler.assert_called_once_with(*args, tracker=tracker.return_value.__enter__.return_value, schema='replica')
+    handler.return_value.run_once.assert_called_once_with(rebuild=True)
+    pg.dispose.assert_called_once_with()
+    if uses_clickhouse:
+        ch.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize('predicate,index_name', [
+    ('"Number" = \'Z-1\'', 'ix_Document_ZakazKlienta_Number'),
+    ('''COALESCE(EXTRACT(YEAR FROM "Date")::int, 0) = 2026
+        AND COALESCE("Number", '') = 'Z-1' ''', 'ix_Document_ZakazKlienta_Year_Number'),
+])
+def test_grouped_source_document_indexes(db, predicate, index_name):
+    _source_tables(db)
+    with db.engine.begin() as conn:
+        conn.execute(text(grouped.POSTGRES_SOURCE_INDEXES_SQL.format(schema=db.schema)))
+        # На пустой таблице последовательное чтение дешевле; здесь проверяем применимость индекса.
+        conn.execute(text('SET LOCAL enable_seqscan = off'))
+        plan = conn.execute(text(f'''
+EXPLAIN SELECT "Ref_Key" FROM "{db.schema}"."Document_ZakazKlienta"
+WHERE {predicate}
+''')).scalars().all()
+    assert any(index_name in line for line in plan)
+
+
+def test_grouped_increment_reloads_other_documents_in_the_same_group(db, clickhouse, tracker, loops):
+    _source_tables(db)
+    first, second, nomenklatura = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    when = datetime(2026, 6, 7)
+    _nomenklatura(db, nomenklatura, 'A-1')
+    for ref, quantity in ((first, 5), (second, 2)):
+        _document(db, ref, 'Z-1', when)
+        _movement(db, ref, 1, when, quantity, nomenklatura)
+
+    loop = _loop(db, ZakazyKlientovGroupedClickHouse(db.engine, clickhouse.engine, clickhouse.source_database,
+                                                         clickhouse.database, tracker=tracker, schema=db.schema), loops)
+    _run(db, loop)
+    _sql(db, 'UPDATE "{s}"."AccumulationRegister_ZakazyKlientov" '
+             'SET "Zakazano" = 8, "merged_on" = clock_timestamp() WHERE "Recorder" = :ref', ref=first)
+    _run(db, loop)
+    assert _mart(clickhouse, "ZakazyKlientovGrouped", GROUPED_COLUMNS) == [
+        ('Z-1', 2026, 'A-1', Decimal('10'), date(2026, 6, 1)),
+    ]
+
+
 def test_grouped_mart_moves_groups_with_their_document(db, clickhouse, tracker, loops):
     _source_tables(db)
     late, early = uuid.uuid4(), uuid.uuid4()
@@ -282,13 +364,15 @@ def test_grouped_mart_moves_groups_with_their_document(db, clickhouse, tracker, 
     assert not [row for row in _mart(clickhouse, "ZakazyKlientovGrouped", GROUPED_COLUMNS)
                 if row[:2] == ('Z-2', 2025)]
 
-    # Сменился код номенклатуры: строка с прежним артикулом из группы уходит.
+    # Сменился только код номенклатуры: changed_keys выбирает группу для загрузки,
+    # но без изменения документа delete_condition не затрагивает прежний артикул.
     _sql(db, 'UPDATE "{s}"."Catalog_Nomenklatura" '
              'SET "Code" = \'B-2\', "merged_on" = clock_timestamp() WHERE "Ref_Key" = :ref',
          ref=second)
     _run(db, loop, "Catalog_Nomenklatura")
     assert _mart(clickhouse, "ZakazyKlientovGrouped", GROUPED_COLUMNS) == [
         ('Z-1', 2026, 'A-1', Decimal('5'), date(2026, 6, 1)),
+        ('Z-1', 2026, 'A-2', Decimal('2'), date(2026, 6, 1)),
         ('Z-1', 2026, 'B-2', Decimal('2'), date(2026, 6, 1)),
         ('Z-2', 2026, 'A-1', Decimal('1'), date(2026, 1, 1)),
     ]

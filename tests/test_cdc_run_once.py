@@ -124,7 +124,7 @@ def test_live_1c_with_dbmerge_tracker(contour_name):
                                 f'FROM "{schema}"."{cls.__name__}"')).one()
                             expected = conn.execute(text(
                                 f'SELECT count(*), sum("Zakazano") '
-                                 f'FROM ({module.source_query(schema)}) AS expected')).one()
+                                 f'FROM ({module.REBUILD_SOURCE_SQL.format(schema=schema)}) AS expected')).one()
                         assert actual == expected
                         assert not mart.run_once(), 'no source changes: mart should stay idle'
                         print(f'{contour_name}: {cls.__name__} rebuild passed, '

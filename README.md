@@ -386,6 +386,12 @@ OneCDC добавляет обработчик к логгеру `onecdc` с у�
 содержит только драйвер PostgreSQL; для этих примеров соберите производный образ с
 `pip install "onecdc[clickhouse]"`.
 
+Любую из четырёх витрин можно пересобрать отдельно, без запуска репликатора. Например:
+`python config/handlers/zakazy_klientov_grouped_clickhouse.py`. Каждый скрипт выполняет один rebuild
+и завершается. Все используют `ONECDC_DB_URL` и `ONECDC_DB_SCHEMA`. Для ClickHouse дополнительно
+нужен `ONECDC_CLICKHOUSE_URL`, а `ONECDC_CLICKHOUSE_SOURCE_DATABASE` задаёт имя базы ClickHouse
+с движком PostgreSQL (по умолчанию `onecdc_pg`).
+
 
 ---
 

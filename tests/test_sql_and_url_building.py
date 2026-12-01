@@ -64,31 +64,28 @@ def test_the_query_text_is_not_parsed_on_the_way(db, sql, expected):
     assert Handler().query(_Context(db.engine, db.schema), sql) == [(expected,)]
 
 
-def test_the_shipped_examples_build_their_sql_the_same_way(db):
+def test_the_shipped_examples_build_their_sql_the_same_way():
     """Примеры — то, что копируют, поэтому способ в них должен быть ровно тот же."""
-    context = _Context(db.engine, db.schema)
-    context.destination = (db.schema, 'example')
+    postgres_templates = [zakazy_klientov_clickhouse.REBUILD_BLOCKS_SQL,
+                          zakazy_klientov_grouped_clickhouse.POSTGRES_MONTHS_SQL,
+                          zakazy_klientov_grouped.PREVIOUS_GROUPS_SQL]
+    for module in (zakazy_klientov, zakazy_klientov_grouped):
+        postgres_templates.extend([module.POSTGRES_DDL, module.REBUILD_BLOCKS_SQL,
+                                   module.REBUILD_SOURCE_SQL, module.INCREMENT_SOURCE_SQL])
+        assert ':last_run_at' in module.INCREMENT_SOURCE_SQL
 
-    texts = [zakazy_klientov.ddl(context), zakazy_klientov.source_query(db.schema),
-             zakazy_klientov.rebuild_blocks_sql(context), zakazy_klientov_grouped.ddl(context),
-             zakazy_klientov_grouped.source_query(db.schema),
-             zakazy_klientov_grouped.groups_to_handle_sql(context),
-             zakazy_klientov_grouped.rebuild_blocks_sql(context)]
-    # У примеров для ClickHouse — их SQL к PostgreSQL; SQL к ClickHouse схему не берёт.
-    texts += [zakazy_klientov_clickhouse.rebuild_blocks_sql(context),
-              zakazy_klientov_grouped_clickhouse.postgres_months_sql(context)]
-
-    for sql in texts:
-        assert f'"{db.schema}".' in sql, 'схема не подставлена'
+    for template in postgres_templates:
+        sql = template.format(schema='example_schema')
+        assert '"example_schema".' in sql, 'схема не подставлена'
         assert '{' not in sql, 'остался маркер или неудвоенная скобка'
-    # Окно осталось параметром, а не уехало в текст.
-    assert ':last_run_at' in zakazy_klientov_grouped.groups_to_handle_sql(context)
 
     for module in (zakazy_klientov_clickhouse, zakazy_klientov_grouped_clickhouse):
-        sql = module.source_query('onecdc_pg')
-        assert '`onecdc_pg`.`AccumulationRegister_ZakazyKlientov`' in sql
-        assert sql.lstrip().startswith('SELECT')
-        assert '{' not in sql
+        assert ':last_run_at' in module.INCREMENT_SOURCE_SQL
+        for template in (module.REBUILD_SOURCE_SQL, module.INCREMENT_SOURCE_SQL):
+            sql = template.format(source_database='onecdc_pg')
+            assert '`onecdc_pg`.`AccumulationRegister_ZakazyKlientov`' in sql
+            assert sql.lstrip().startswith(('SELECT', 'WITH'))
+            assert '{' not in sql
 
 
 @pytest.mark.parametrize("value", ['on"ecdc', 'one\ncdc', 'onecdc\t;', 'щ' * 32])
