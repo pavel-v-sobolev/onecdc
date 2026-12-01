@@ -374,7 +374,7 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
     calls = []
 
     def guarded_merge(*args, **kwargs):
-        assert kwargs['source_query']
+        assert kwargs['source_query'] is not None
         assert kwargs['tracker'] is tracker
         handle = kwargs['lease_handle']
         assert handle is not None
@@ -405,8 +405,38 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
     assert handler.run_once()
     assert len(calls) > before
     with db.engine.connect() as conn:
-        assert conn.scalar(text(f'SELECT "Artikul" FROM "{db.schema}"."{class_name}" '
-                                'WHERE "Zakazano" = 5')) == 'B'
+        artikuls = conn.scalars(text(f'SELECT "Artikul" FROM "{db.schema}"."{class_name}" '
+                                    'WHERE "Zakazano" = 5 ORDER BY "Artikul"')).all()
+        assert artikuls == (['A', 'B'] if class_name == 'ZakazyKlientovGrouped' else ['B'])
+
+
+def test_grouped_postgres_expands_current_group_and_deletes_previous_group(db, tracker):
+    from datetime import datetime
+    import uuid
+    from sqlalchemy import text
+    from config.handlers import ZakazyKlientovGrouped
+    from test_clickhouse_handlers import _source_tables, _movement, _nomenklatura, _document
+
+    _source_tables(db)
+    when = datetime(2026, 6, 7)
+    first, second, item = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    _nomenklatura(db, item, 'A')
+    _document(db, first, 'Z-1', when)
+    _movement(db, first, 1, when, 5, item)
+    _movement(db, second, 1, when, 2, item)
+    mart = ZakazyKlientovGrouped(db.engine, tracker=tracker, schema=db.schema)
+    assert mart.run_once(rebuild=True)
+
+    # Приход документа одновременно очищает заглушку и пересчитывает группу с обоими заказами.
+    def arrive():
+        _document(db, second, 'Z-1', when)
+        return True
+
+    tracker.exec(arrive, destination=(db.schema, 'Document_ZakazKlienta'))
+    assert mart.run_once()
+    with db.engine.connect() as conn:
+        assert conn.execute(text(f'SELECT "Number", "Year", "Zakazano" '
+                                 f'FROM "{db.schema}"."ZakazyKlientovGrouped"')).all() == [('Z-1', 2026, 7)]
 
 
 def test_example_lost_pass_lease_does_not_advance_watermark(db, tracker, monkeypatch):

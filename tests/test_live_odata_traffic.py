@@ -98,13 +98,16 @@ def test_live_odata_traffic_updates_marts():
                 old_number = remember(document, 'Number')
                 assert remember(document, 'Posted') is True
 
-                def cycle(label):
+                def cycle(label, *, rebuild_grouped=False):
                     repl.run_once(notify_changes=False)
                     assert not repl.changes.failed_objects
                     ran = [mart.run_once() for mart in marts]
                     for mart, module in zip(marts, (zakazy_klientov, zakazy_klientov_grouped), strict=True):
+                        if rebuild_grouped and isinstance(mart, ZakazyKlientovGrouped):
+                            # Инкремент не удаляет старый артикул при изменении одного справочника.
+                            assert mart.run_once(rebuild=True)
                         name = mart.destination[1]
-                        expected = module.source_query(schema)
+                        expected = module.REBUILD_SOURCE_SQL.format(schema=schema)
                         columns = ', '.join('"' + c['name'] + '"' for c in
                                             inspect(engine).get_columns(name, schema=schema))
                         with engine.connect() as conn:
@@ -124,7 +127,7 @@ def test_live_odata_traffic_updates_marts():
                 token = uuid.uuid4().hex
                 new_code = ('T' + token)[:len(old_code)]
                 patch(catalog, 'Code', new_code)
-                assert all(cycle('catalog code changed'))
+                assert all(cycle('catalog code changed', rebuild_grouped=True))
                 with engine.connect() as conn:
                     assert conn.scalar(text(f'SELECT count(*) FROM "{schema}"."ZakazyKlientov" '
                                             'WHERE "Artikul" = :code'), {'code': new_code}) > 0

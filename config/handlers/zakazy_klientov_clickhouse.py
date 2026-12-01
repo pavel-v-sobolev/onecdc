@@ -21,23 +21,23 @@ timestamptz приходит в ClickHouse без пояса, и окно merged
 1) Источник — SELECT в диалекте ClickHouse. Условие окна то же: UNION ALL по merged_on каждого
    источника. Соединения и IN с подзапросом выполняются в ClickHouse, а не в PostgreSQL.
 
-2) Подключение к ClickHouse передаётся в конструктор: MartHandler получает PostgreSQL engine для чтения источников
-   (context.engine). Адрес и пароль ClickHouse в этом файле не пишутся: engine создаёт runner_marts.py
-   из переменной окружения.
+2) Общий runner передаёт подключения в конструктор. При прямом запуске файл создаёт их из
+   ONECDC_DB_URL и ONECDC_CLICKHOUSE_URL и выполняет одну пересборку. ONECDC_DB_SCHEMA задаёт
+   схему источников и трекера, ONECDC_CLICKHOUSE_SOURCE_DATABASE — базу-источник (onecdc_pg).
 
 3) Витрина — ReplacingMergeTree. Изменённая строка записывается новой версией, а прежняя исчезает
    при фоновом слиянии кусков, поэтому читать витрину нужно с FINAL. Ключ merge dbmerge берёт из
    ORDER BY таблицы: по нему же ReplacingMergeTree схлопывает версии.
 """
 
-from sqlalchemy import Engine, and_, select, text, tuple_, union_all
-from dbmerge import MartContext, MartHandler, dbmerge
+import logging
+import os
 
-from .zakazy_klientov import rebuild_blocks_sql
+from dbmerge import MartContext, MartHandler, MergeTracker, dbmerge
+from sqlalchemy import Engine, and_, create_engine, text
 
 
-def source_query(source_database: str) -> str:
-    return f"""
+REBUILD_SOURCE_SQL = """
 SELECT
 	s.Recorder AS Recorder,
 	s.Recorder_Type AS Recorder_Type,
@@ -57,16 +57,20 @@ LEFT JOIN (
 """
 
 
-def clickhouse_ddl(database: str) -> str:
-    """
-    Таблица витрины в ClickHouse.
+INCREMENT_SOURCE_SQL = 'WITH source_rows AS (' + REBUILD_SOURCE_SQL + """)
+SELECT * FROM source_rows
+WHERE (Recorder, Recorder_Type, LineNumber) IN (
+    SELECT Recorder, Recorder_Type, LineNumber FROM source_rows
+    WHERE merged_on > :last_run_at
+    UNION ALL
+    SELECT Recorder, Recorder_Type, LineNumber FROM source_rows
+    WHERE Nomenklatura_merged_on > :last_run_at
+)
+"""
 
-    Количество в 1С — Число(15, 3). Не Nullable только ключ, merged_on и флаг: их репликатор заполняет
-    всегда, и NULL здесь означал бы ошибку в источнике. dbmerge откажется его загружать, а не запишет
-    1970-01-01 или false. Period бывает пуст: так выглядит запись о пустом наборе движений
-    (README_DB.md, раздел про is_deleted_or_empty).
-    """
-    return f"""
+
+# Period бывает NULL у записи о пустом наборе движений.
+CLICKHOUSE_DDL = """
 CREATE TABLE IF NOT EXISTS `{database}`.`ZakazyKlientov` (
 	Recorder UUID,
 	Recorder_Type String,
@@ -80,6 +84,21 @@ CREATE TABLE IF NOT EXISTS `{database}`.`ZakazyKlientov` (
 )
 ENGINE = ReplacingMergeTree
 ORDER BY (Recorder, Recorder_Type, LineNumber)
+"""
+
+
+
+REBUILD_BLOCKS_SQL = """
+SELECT DISTINCT to_char(date_trunc('month', "Period"), 'YYYY-MM') AS label,
+       date_trunc('month', "Period")::date AS begins,
+       (date_trunc('month', "Period") + interval '1 month')::date AS ends
+  FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
+ WHERE "Period" IS NOT NULL
+UNION ALL
+SELECT '0000-00' AS label, NULL::date AS begins, NULL::date AS ends
+ WHERE EXISTS (SELECT 1 FROM "{schema}"."AccumulationRegister_ZakazyKlientov"
+                WHERE "Period" IS NULL)
+ ORDER BY label
 """
 
 
@@ -103,17 +122,19 @@ class ZakazyKlientovClickHouse(MartHandler):
 
     def setup(self, context: MartContext) -> None:
         with self.clickhouse.begin() as conn:
-            conn.execute(text(clickhouse_ddl(self.database)))
+            conn.execute(text(CLICKHOUSE_DDL.format(database=self.database)))
 
     def rebuild(self, context: MartContext):
         """Пересобрать витрину по месяцам, как в zakazy_klientov.py: удалять здесь нечего."""
-        for label, begin, end in self.query(context, rebuild_blocks_sql(context)):
+        blocks = REBUILD_BLOCKS_SQL.format(schema=context.destination[0] or 'public')
+        source = REBUILD_SOURCE_SQL.format(source_database=self.source_database)
+        for label, begin, end in self.query(context, blocks):
             if context.rebuild_from and label <= context.rebuild_from:
                 continue                      # этот месяц уже посчитан до перезапуска процесса
 
             with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=self.database,
-                         source_query=source_query(self.source_database)) as merge:
+                          source_query=source) as merge:
                 period = merge.source_table.c["Period"]
                 # Пустые наборы регистра тоже представлены строками: Period у них NULL.
                 # Отдельная метка сортируется до месяцев и поддерживает resume.
@@ -125,23 +146,37 @@ class ZakazyKlientovClickHouse(MartHandler):
             yield label
 
     def process_changes(self, context: MartContext) -> None:
+        source = text(INCREMENT_SOURCE_SQL.format(source_database=self.source_database)).bindparams(
+            last_run_at=context.watermark)
         with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=self.database,
-                     source_query=source_query(self.source_database)) as merge:
-
-            # Одна ветка на каждый источник, как в PostgreSQL-варианте.
-            names = ("Recorder", "Recorder_Type", "LineNumber")
-            changed = merge.source_table.alias('changed')
-            row_key = tuple(changed.c[name] for name in names)
-
-            changed_by_register = select(*row_key).where(
-                changed.c["merged_on"] > context.watermark)
-            changed_by_nomenklatura = select(*row_key).where(
-                changed.c["Nomenklatura_merged_on"] > context.watermark)
-
-            merge.exec(source_condition=tuple_(*(merge.source_table.c[name] for name in names)).in_(
-                union_all(changed_by_register, changed_by_nomenklatura)))
+                     source_query=source) as merge:
+            merge.exec()
 
         context.logger.info(
             f'Data Mart changes applied since {context.watermark}; '
             f'Next run will apply since {context.next_watermark}')
+
+
+def main() -> None:
+    logging.basicConfig(level=os.environ.get('ONECDC_LOG_LEVEL', 'INFO').strip().upper() or 'INFO')
+    schema = os.environ.get('ONECDC_DB_SCHEMA')
+    source_database = os.environ.get('ONECDC_CLICKHOUSE_SOURCE_DATABASE', 'onecdc_pg')
+    pg_url = os.environ['ONECDC_DB_URL']
+    ch_url = os.environ['ONECDC_CLICKHOUSE_URL']
+    engine = create_engine(pg_url, pool_pre_ping=True)
+    try:
+        clickhouse = create_engine(ch_url, pool_pre_ping=True)
+        try:
+            with MergeTracker(engine, schema=schema) as tracker:
+                mart = ZakazyKlientovClickHouse(engine, clickhouse, source_database, tracker=tracker, schema=schema)
+                if not mart.run_once(rebuild=True):
+                    logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+        finally:
+            clickhouse.dispose()
+    finally:
+        engine.dispose()
+
+
+if __name__ == '__main__':
+    main()
