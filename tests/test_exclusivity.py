@@ -1,6 +1,5 @@
 """
-Межпроцессная исключительность: узел обмена читает один процесс, витрину одного обработчика
-считает один процесс.
+Межпроцессная исключительность: узел обмена читает только один процесс.
 
 Почему это не решалось транзакцией. Транзакция даёт атомарность и изоляцию от частичного
 состояния, но НЕ даёт взаимного исключения: классическая потеря обновления помещается внутрь неё
@@ -23,19 +22,7 @@ import fake_1c
 from onecdc import Replicator
 from onecdc.db_logs import (NODE_HEARTBEAT_FIELD, NODE_KEY_FIELD, NODE_OWNER_FIELD,
                             create_table_if_absent, exchange_nodes_table)
-from onecdc.handlers import LEASE_HEARTBEAT_FIELD, LEASE_OWNER_FIELD, HandlerLoop
 from onecdc.lease import LEASE_ROLE_TTL, Lease
-
-
-class Spy:
-    ON = ["Catalog_X"]
-    name = "spy"
-
-    def __init__(self):
-        self.calls = []
-
-    def handle(self, context):
-        self.calls.append(context)
 
 
 def _lease(db, owner: str) -> Lease:
@@ -210,67 +197,6 @@ def test_a_package_is_confirmed_while_the_node_is_ours(db):
         repl.run_once()
 
         assert fake.received_no == 1
-
-
-# --- Имя обработчика ---
-
-def test_the_second_process_does_not_run_the_same_handler(db):
-    first_spy, second_spy = Spy(), Spy()
-    first = HandlerLoop(db.engine, db.schema, first_spy)
-    second = HandlerLoop(db.engine, db.schema, second_spy)
-    try:
-        first.run_if_pending()
-        second.run_if_pending()
-
-        assert len(first_spy.calls) == 1
-        assert second_spy.calls == [], 'витрину одного обработчика считают два процесса'
-    finally:
-        first.close()
-        second.close()
-
-
-def test_the_name_passes_to_the_next_process_after_a_graceful_stop(db):
-    first_spy, second_spy = Spy(), Spy()
-    first = HandlerLoop(db.engine, db.schema, first_spy)
-    second = HandlerLoop(db.engine, db.schema, second_spy)
-    try:
-        first.run_if_pending()
-        first.close()
-
-        second.run_if_pending()
-
-        assert second_spy.calls, 'сменщик не подхватил имя после штатного ухода'
-    finally:
-        second.close()
-
-
-def test_the_name_passes_after_the_holder_stops_breathing(db):
-    first_spy, second_spy = Spy(), Spy()
-    first = HandlerLoop(db.engine, db.schema, first_spy)
-    second = HandlerLoop(db.engine, db.schema, second_spy)
-    try:
-        first.run_if_pending()
-        first._lease.close()
-        with db.engine.begin() as conn:
-            conn.execute(first.table.update().values(**{
-                # Имя переписываем на постороннего владельца, а не просто состариваем отметку:
-                # поток отметки живости предшественника продлевает строки условием
-                # `owner = свой`, и, останови мы его хоть трижды, он мог бы оказаться уже внутри
-                # запроса и освежить строку после нас. С чужим владельцем он не найдёт ничего.
-                LEASE_OWNER_FIELD: 'ghost',
-                LEASE_HEARTBEAT_FIELD: text(
-                    f"now() - interval '{LEASE_ROLE_TTL + 60} seconds'"),
-                # Отматываем и окно: предшественник записал last_run_at мгновение назад, и у
-                # сменщика оно оказалось бы пустым — проверка зависела бы от микросекунд, а не от
-                # передачи имени. В бою между этими событиями проходит не меньше TTL.
-                'last_run_at': text("now() - interval '1 hour'"),
-            }))
-
-        second.run_if_pending()
-
-        assert second_spy.calls, 'брошенное имя должно достаться следующему'
-    finally:
-        second.close()
 
 
 @pytest.mark.parametrize("level", ["REPEATABLE_READ", "SERIALIZABLE"])

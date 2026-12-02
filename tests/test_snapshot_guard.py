@@ -203,6 +203,9 @@ def test_table_parts_of_a_deleted_owner_are_marked(db, monkeypatch):
         for part in parts:
             total, marked = _counts(db, part)
             assert total == marked, f'{part}: строки удалённого документа остались живыми'
+            record = repl.tracker.last_merge(part, schema=db.schema)
+            assert record.scope == 'full_load'
+            assert record.changed == (alive_before[part][0] > alive_before[part][1])
 
 
 def test_marking_table_parts_is_idempotent(db, monkeypatch):

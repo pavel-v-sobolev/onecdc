@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from onecdc import FullLoadCron, HandlerLoop, Replicator
+from onecdc import FullLoadCron, Replicator
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / 'src' / 'onecdc'
@@ -21,7 +21,8 @@ SRC = ROOT / 'src' / 'onecdc'
 # считаем — там это история, и она обязана остаться.
 REMOVED = ('read_by_key', '_recheck_batch', '_still_in_1c', 'is_entity_absent',
            '_supports_keyset', '_keyset_filter', '_period_partitions',
-           'DB_NOW_WITHOUT_TIMEZONE', 'read_accounting_register')
+           'DB_NOW_WITHOUT_TIMEZONE', 'read_accounting_register', 'HandlerLoop',
+           'WriteTracker', 'onecdc_handlers', 'onecdc_writes_in_process')
 HISTORY_IS_FINE = {'CHANGELOG.md', 'PLAN.md', 'audit_status_0.2.1.md'}
 
 # Механизм, у которого не осталось имени в коде: перепроверку кандидатов на пометку убрали вместе
@@ -36,12 +37,10 @@ def _documented_signature(text: str, cls: str) -> list[str]:
     return re.findall(r'^ {4}(\w+)[ \t]*[:,=]', block.group(1), re.M)
 
 
-@pytest.mark.parametrize("cls", [Replicator, HandlerLoop, FullLoadCron])
+@pytest.mark.parametrize("cls", [Replicator, FullLoadCron])
 def test_the_documented_constructor_matches_the_code(cls):
     documented = _documented_signature((ROOT / 'README_API.md').read_text(), cls.__name__)
-    # HandlerLoop.write_tracker — служебный параметр, упомянутый отдельно от примера.
-    omitted = {'self', 'write_tracker'} if cls is HandlerLoop else {'self'}
-    actual = [name for name in inspect.signature(cls.__init__).parameters if name not in omitted]
+    actual = [name for name in inspect.signature(cls.__init__).parameters if name != 'self']
 
     assert documented == actual, 'порядок и состав параметров разошлись с кодом'
 
@@ -51,13 +50,13 @@ def test_documented_methods_exist_with_the_documented_parameters():
     В справочнике методы подписаны параметрами. Параметр, которого нет, — обещание, за которым
     пользователь придёт с TypeError.
 
-    Сверяем со всеми публичными классами сразу: `run_forever` есть у трёх, и какой из них описывает
+    Сверяем со всеми публичными классами сразу: `run_forever` есть у обоих, и какой из них описывает
     конкретная строка справочника, из текста не вывести. Ошибка — параметр, которого нет ни у
     одного.
     """
     text = (ROOT / 'README_API.md').read_text()
     known: dict[str, set[str]] = {}
-    for cls in (Replicator, HandlerLoop, FullLoadCron):
+    for cls in (Replicator, FullLoadCron):
         for name, member in inspect.getmembers(cls, inspect.isfunction):
             if not name.startswith('_'):
                 known.setdefault(name, set()).update(

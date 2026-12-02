@@ -27,8 +27,8 @@ It uses the standard OData interface and exchange plans to read changes and upda
 3. К загруженным таблицам можно обращаться напрямую или строить над ними витрины. Обработчики (handlers) запускают ваш Python-код при изменении данных. Например, обработчик может обновлять витрину из SQL-запроса, пересчитывая только затронутые записи. Готовые примеры приведены ниже.
 
 Новые витрины на `dbmerge.MartHandler` и дополнительный журнал `MergeTracker` имеют
-статус **beta**. Это отдельный API, старые `Handler`/`HandlerLoop` не заменяются.
-Витрины и их раннеры работают непосредственно на dbmerge >= 2.7.0, без onecdc;
+статус **beta**. Для витрин используется API dbmerge.
+Витрины и их раннеры работают непосредственно на dbmerge >= 2.8.0, без onecdc;
 onecdc передаёт в общий журнал изменения реплицируемых источников.
 Настройка, ограничения и примеры — в [MARTS.md](MARTS.md).
 
@@ -53,7 +53,7 @@ pip install "onecdc[postgres]"
 [dbmerge](https://github.com/pavel-v-sobolev/dbmerge). OneCDC создаёт схемы, таблицы и колонки
 автоматически; пользователю БД нужны соответствующие права. Требуется Python 3.10 или новее.
 Матрица CI охватывает Python 3.10–3.15.
-Минимальная версия `dbmerge` — 2.7.0; `uv.lock` фиксирует зависимости для тестов из репозитория,
+Минимальная версия `dbmerge` — 2.8.0; `uv.lock` фиксирует зависимости для тестов из репозитория,
 а установка через `pip` и сборка Docker-образа из PyPI разрешают их заново.
 
 ### Требования к ресурсам
@@ -229,8 +229,7 @@ rep.run_forever(interval=60)   # основной режим: непрерывн
 На каждый объект 1С заводится своя таблица: имя транслитерируется, к полям добавляются служебные
 (`merged_on`, `inserted_on`, `is_deleted_or_empty`, `exchange_message_no`). Схемы, таблицы и новые
 колонки библиотека создаёт сама. Рядом появляются служебные таблицы, по которым видно состояние
-загрузки: журнал `onecdc_replicator_log`, реестр объектов `onecdc_metadata_objects`, состояние обработчиков
-`onecdc_handlers`, реестр незавершённых записей `onecdc_writes_in_process`, реестр имён
+загрузки: журнал `onecdc_replicator_log`, реестр объектов `onecdc_metadata_objects`, реестр имён
 таблиц и колонок `onecdc_name_claims` и реестр читателей узлов обмена `onecdc_exchange_nodes`.
 Отдельно `dbmerge` ведёт журнал записей `dbmerge_tracking`; витрины `MartHandler` хранят своё
 состояние в `dbmerge_marts`. Эти таблицы не заменяют служебные таблицы OneCDC.
@@ -262,8 +261,8 @@ rep.run_forever(interval=60)   # основной режим: непрерывн
 
 ## Классы библиотеки
 
-`Replicator` читает изменения и записывает их в БД. `Handler` и `HandlerLoop` запускают ваш код
-при изменении данных, а `FullLoadCron` выполняет полную выгрузку по расписанию.
+`Replicator` читает изменения и записывает их в БД, а `FullLoadCron` выполняет
+полную выгрузку по расписанию. Для витрин используйте `dbmerge.MartHandler`.
 Параметры и методы этих классов описаны в [README_API.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/README_API.md).
 
 ## Логирование
@@ -342,10 +341,9 @@ OneCDC добавляет обработчик к логгеру `onecdc` с у�
 владение tracker и запуск — в [MARTS.md](MARTS.md).
 
 В [минимальном примере](MARTS.md#витрины-принадлежат-dbmerge) конструктору передаются `engine`
-и открытый `tracker=tracker`, затем вызывается `run_once()` или `run_forever()`. Старые
-`Handler` / `HandlerLoop` доступны для существующего кода, но примеры ниже используют `MartHandler`.
+и открытый `tracker=tracker`, затем вызывается `run_once()` или `run_forever()`.
 
-Соберите `SELECT` со всеми `JOIN` по GUID-ключам и передайте его в `source_query` (dbmerge 2.7.0+).
+Соберите `SELECT` со всеми `JOIN` по GUID-ключам и передайте его в `source_query`.
 Создавать `VIEW` не нужно; в `setup` остаётся DDL таблицы витрины и индексов. Дальше обработчик работает так:
 
 - контекст передаёт `watermark` (последнюю сохранённую отметку) и `next_watermark` (безопасную
@@ -401,9 +399,9 @@ OneCDC добавляет обработчик к логгеру `onecdc` с у�
 |---|---|
 | [README.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/README.md) | этот файл: обзор, установка, запуск |
 | [README_ENV.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/README_ENV.md) | запуск из окружения: все переменные `ONECDC_*`, значения по умолчанию, ошибки конфигурации |
-| [README_API.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/README_API.md) | классы, которые собирает пользователь: `Replicator`, `Handler`, `HandlerLoop`, `FullLoadCron`; обработчики — окно изменений, когда их вызывают, пересборка витрины |
+| [README_API.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/README_API.md) | классы, которые собирает пользователь: `Replicator`, `FullLoadCron`; запуск и настройка репликации |
 | [README_DB.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/README_DB.md) | что появляется в целевой БД: таблицы, служебные поля, служебные таблицы |
-| [DESIGN.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/DESIGN.md) | внутреннее устройство для тех, кто правит код: интерфейс OData, цикл изменений, пагинация полной выгрузки, гонки со снимком, механика обработчиков |
+| [DESIGN.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/DESIGN.md) | внутреннее устройство: интерфейс OData, цикл изменений, пагинация полной выгрузки и гонки со снимком |
 | [CHANGELOG.md](https://github.com/pavel-v-sobolev/onecdc/blob/main/CHANGELOG.md) | что менялось от версии к версии |
 | [config/runner.py](https://github.com/pavel-v-sobolev/onecdc/blob/main/config/runner.py) | шаблон точки входа: репликатор, обработчики и расписания в одном файле |
 | [config/handlers](https://github.com/pavel-v-sobolev/onecdc/tree/main/config/handlers) | примеры обработчиков |

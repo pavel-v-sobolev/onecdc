@@ -33,17 +33,22 @@ def main():
             #                          tracker=tracker, schema=SOURCE_SCHEMA)
             # ZakazyKlientovGroupedClickHouse(engine, clickhouse, 'onecdc_pg',
             #                                 tracker=tracker, schema=SOURCE_SCHEMA)
-            signal.signal(signal.SIGTERM, request_stop)
-            signal.signal(signal.SIGINT, request_stop)
-            with ThreadPoolExecutor(max_workers=len(marts), thread_name_prefix='mart') as executor:
-                try:
-                    futures = [executor.submit(mart.run_forever, poll_interval=POLL_INTERVAL)
-                               for mart in marts]
-                    for future in as_completed(futures):
-                        future.result()
-                finally:
-                    # Остановить workers до ожидания executor и закрытия tracker.
-                    request_stop()
+            previous_signals = {}
+            try:
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    previous_signals[signum] = signal.signal(signum, request_stop)
+                with ThreadPoolExecutor(max_workers=len(marts), thread_name_prefix='mart') as executor:
+                    try:
+                        futures = [executor.submit(mart.run_forever, poll_interval=POLL_INTERVAL)
+                                   for mart in marts]
+                        for future in as_completed(futures):
+                            future.result()
+                    finally:
+                        # Остановить workers до ожидания executor и закрытия tracker.
+                        request_stop()
+            finally:
+                for signum, previous in previous_signals.items():
+                    signal.signal(signum, previous)
     finally:
         engine.dispose()
 
