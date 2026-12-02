@@ -29,8 +29,10 @@ from config.handlers import zakazy_klientov_grouped_clickhouse as grouped
 from conftest import TEST_DB_URL
 from dbmerge import MergeTracker, request_rebuild, reset_stop
 
+# Инкремент агрегата читает PostgreSQL из нескольких веток запроса одновременно.
 CLICKHOUSE_URL = os.environ.get(
-    "ONECDC_TEST_CLICKHOUSE_URL", "clickhousedb://default:@localhost:8123/default")
+    "ONECDC_TEST_CLICKHOUSE_URL",
+    "clickhousedb://default:@localhost:8123/default?postgresql_connection_pool_size=64")
 _PG = make_url(TEST_DB_URL)
 CLICKHOUSE_POSTGRES = os.environ.get("ONECDC_TEST_CLICKHOUSE_POSTGRES",
                                      f"{_PG.host}:{_PG.port or 5432}")
@@ -157,13 +159,11 @@ def _loop(db, handler, loops):
 
 def _run(db, loop, *changed_tables):
     """
-    Сигнал, как его подаёт репликатор, и один оборот цикла. Упавший обработчик цикл не пробрасывает,
-    а записывает в last_error — поэтому проверяем её, иначе тест сверял бы витрину прошлого прогона.
+    Записать изменение в журнал dbmerge и выполнить один проход витрины.
     """
     for table in changed_tables or ("AccumulationRegister_ZakazyKlientov",):
         loop.tracker.exec(lambda: True, destination=(db.schema, table))
     assert loop.run_if_pending()
-
 
 
 def _mart(clickhouse, table, columns):

@@ -357,11 +357,11 @@ class DBWriter:
         отметка защищает с запасом.
 
         Отсюда берётся только started_at прогона для пометки пропавших строк (см. full_load_keys).
-        Guard'ы ниже и верхняя граница окна обработчиков считаются иначе — по реестру незавершённых
-        merge (WriteTracker.boundary): «сейчас» перешагнуло бы строки, уже помеченные прошедшим
+        Guard'ы страниц используют границу журнала dbmerge (MergeTracker.safe_boundary):
+        «сейчас» перешагнуло бы строки, уже помеченные прошедшим
         merged_on, но ещё не закоммиченные.
 
-        Отметка возвращается без часового пояса — см. DB_NOW_WITH_TIMEZONE.
+        Отметка возвращается с часовым поясом — см. DB_NOW_WITH_TIMEZONE.
         """
         with self.engine.connect() as conn:
             return conn.scalar(select(DB_NOW_WITH_TIMEZONE))

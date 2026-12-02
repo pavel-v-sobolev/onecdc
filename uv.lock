@@ -409,16 +409,16 @@ wheels = [
 
 [[package]]
 name = "dbmerge"
-version = "2.7.2"
+version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "alembic" },
     { name = "sqlalchemy", version = "2.0.58", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "sqlalchemy", version = "2.1.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/29/db81cfee5ca47d41736c98bb49c0d21c01611ab63f371c49e803eb572fdc/dbmerge-2.7.2.tar.gz", hash = "sha256:103273142fed5628e359847936fba88af9111c0c4060940d7736d91d645089e8", size = 163281, upload-time = "2026-11-27T06:33:47.636Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9d/b5/e65dfa59fed89c6ccd58d7099205163bfadcfc6bbb642df85ef5a1cded83/dbmerge-2.8.0.tar.gz", hash = "sha256:29d2dae4681ebeb2b090e4127284bd530bc348192169c2356a839a9b5006f327", size = 164195, upload-time = "2026-12-01T15:26:51.606Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/94/7e/75deda3796a6285f715987f07449ea621276eaec777bab5b2396fe339e71/dbmerge-2.7.2-py3-none-any.whl", hash = "sha256:2e80498e750b65f851ca5e86243ea01dd7470424199adac6c71df198be2d7f6b", size = 95543, upload-time = "2026-11-27T06:33:46.115Z" },
+    { url = "https://files.pythonhosted.org/packages/03/3e/d35daf60cd1b25cf9edfab1d2f76c48b65fba4b2c634044d38ed06541bf9/dbmerge-2.8.0-py3-none-any.whl", hash = "sha256:a87a01a452454c30b633c1199bd091be0240a0ddb0c379bb00e5ff90bc7703d2", size = 96180, upload-time = "2026-12-01T15:26:49.985Z" },
 ]
 
 [package.optional-dependencies]
@@ -741,7 +741,7 @@ wheels = [
 
 [[package]]
 name = "onecdc"
-version = "2.1.0"
+version = "2.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "croniter" },
@@ -770,8 +770,8 @@ postgres = [
 [package.metadata]
 requires-dist = [
     { name = "croniter", specifier = ">=6.0.0" },
-    { name = "dbmerge", specifier = ">=2.7.0" },
-    { name = "dbmerge", extras = ["clickhouse"], marker = "extra == 'clickhouse'", specifier = ">=2.7.0" },
+    { name = "dbmerge", specifier = ">=2.8.0" },
+    { name = "dbmerge", extras = ["clickhouse"], marker = "extra == 'clickhouse'", specifier = ">=2.8.0" },
     { name = "onecdc", extras = ["clickhouse"], marker = "extra == 'dev'" },
     { name = "onecdc", extras = ["postgres"], marker = "extra == 'dev'" },
     { name = "psycopg2-binary", marker = "extra == 'postgres'", specifier = ">=2.9.12" },

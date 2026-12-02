@@ -9,7 +9,7 @@ dev-Postgres. Параметры подключения берутся из debu
 
 Требует доступной 1С и Postgres (помечен маркером integration). Не настроен контур — тест
 пропускается; недоступен сам стенд — падает, и это разные вещи. Запуск:
-  - через pytest: `uv run pytest tests/test_cdc_run_once.py`;
+  - через pytest: `uv run --extra dev pytest -o addopts= -m integration tests/test_cdc_run_once.py`;
   - напрямую, без pytest: `uv run python tests/test_cdc_run_once.py`.
 """
 
@@ -59,7 +59,7 @@ def test_run_once_against_live_1c():
 
 @pytest.mark.integration
 @pytest.mark.parametrize('contour_name', ['trade_demo1', 'buh_demo1'])
-def test_live_1c_with_dbmerge_tracker(contour_name):
+def test_live_1c_with_dbmerge_tracker(contour_name, monkeypatch):
     """Два повторяемых CDC-прохода с новым журналом, без подтверждения пакета.
 
     Данные пишутся в отдельную временную схему и удаляются после теста.
@@ -79,17 +79,31 @@ def test_live_1c_with_dbmerge_tracker(contour_name):
                               engine=engine, db_schema=schema, tracker=tracker,
                               automatic_full_load=False)
             try:
+                # Не принять пропущенный второй проход за успешное повторное чтение пакета.
+                reads = 0
+                read_changes = repl.changes.read_changes
+
+                def read_live_changes():
+                    nonlocal reads
+                    read_changes()
+                    reads += 1
+
+                monkeypatch.setattr(repl.changes, 'read_changes', read_live_changes)
                 for attempt in range(2):
                     repl.run_once(notify_changes=False)
-                    assert repl.metadata.is_loaded, 'CDC cycle skipped (exchange node busy?)'
+                    assert reads == attempt + 1, 'CDC cycle skipped (exchange node busy?)'
                     assert len(repl.metadata) > 0
                     assert not repl.changes.failed_objects, repl.changes.failed_objects
                     with engine.connect() as conn:
                         operations = conn.execute(select(tracker.table).where(
                             tracker.table.c.row_kind == 'operation')).mappings().all()
                     assert all(row['finished_at'] is not None for row in operations)
+                    assert all(row['scope'] == 'changes' and row['schema'] == schema
+                               for row in operations)
                     if repl.changes.rows_read():
                         assert operations, 'source writes did not reach dbmerge journal'
+                        if attempt == 0:
+                            assert any(row['changed'] for row in operations)
                     print(f'{contour_name}: pass={attempt + 1}, '
                           f'metadata={len(repl.metadata)}, rows={repl.changes.rows_read()}, '
                           f'journal_operations={len(operations)}')
@@ -98,6 +112,8 @@ def test_live_1c_with_dbmerge_tracker(contour_name):
                 from config.handlers import zakazy_klientov, zakazy_klientov_grouped
                 from dbmerge import reset_stop
                 tables = set(inspect(engine).get_table_names(schema=schema))
+                assert 'dbmerge_tracking' in tables
+                assert tables.isdisjoint({'onecdc_handlers', 'onecdc_writes_in_process'})
                 if contour_name == 'trade_demo1':
                     required = set(ZakazyKlientovGrouped.sources)
                     for source in sorted(required - tables):

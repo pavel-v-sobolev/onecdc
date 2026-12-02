@@ -662,14 +662,16 @@ def test_page_timestamp_is_clamped_to_unfinished_merges(db, monkeypatch):
     rep.writer.save = lambda name, obj, full_load_started_at=None: (
         saved.append(full_load_started_at) or _ZERO_RESULT)
 
-    table_name = rep._handler_key("Catalog_X")
     # Чужой merge в ту же таблицу, ещё не закоммиченный: его строки другим процессам не видны.
-    with rep.writes.track(table_name) as tracked:
-        rep.full_load("Catalog_X", batch_size=10)
+    from contextlib import closing
+    from dbmerge import MergeTracker
 
-    assert saved and all(s <= tracked.started_at for s in saved), (
-        f"отметка страницы {saved} должна быть не позже старта незавершённого merge "
-        f"{tracked.started_at}")
+    with closing(rep), MergeTracker(db.engine, schema=db.schema) as other_tracker:
+        record, _ = other_tracker.exec(
+            lambda: rep.full_load("Catalog_X", batch_size=10),
+            destination=(db.schema, "Catalog_X"))
+
+    assert saved == [record.started_at]
 
 
 def _partitioned(db, monkeypatch, rows_per_page, *, date_field="Date"):

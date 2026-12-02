@@ -1,11 +1,12 @@
 """Интеграция нового журнала и витрин; реальные транзакции PostgreSQL, без 1С."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import importlib
+import signal
 import threading
 from unittest.mock import patch
 
@@ -55,8 +56,7 @@ def test_writer_tracks_changes_noops_and_full_load(db, tracker):
 
 
 def test_mark_missing_is_tracked_even_when_full_load_has_no_pages(db, tracker, monkeypatch):
-    rep = _replicator(db)
-    rep.writer.tracker = tracker
+    rep = _replicator(db, tracker=tracker)
     try:
         rep.writer.save(CATALOG, DataObject(rep.metadata[CATALOG], [
             _record(Ref_Key='gone', Val='old')]))
@@ -249,6 +249,32 @@ def test_writer_failure_leaves_unfinished_operation_for_recovery(db, tracker):
     assert tracker.watermark('orders', schema=db.schema) is None
 
 
+def test_mart_recovers_a_committed_write_without_a_finished_journal_record(db, tracker):
+    orders, handler, write = _orders(db, tracker)
+    write(insert(orders).values(id=1, customer_id='a', amount=10))
+    assert handler.run_once()
+
+    def interrupted_write():
+        with db.engine.begin() as conn:
+            conn.execute(update(orders).values(amount=20))
+        raise RuntimeError('interrupted after commit')
+
+    with pytest.raises(RuntimeError, match='interrupted after commit'):
+        tracker.exec(interrupted_write, destination=(db.schema, 'orders'), scope='changes')
+    journal = tracker.table
+    with db.engine.begin() as conn:
+        now = conn.scalar(select(func.now()))
+        conn.execute(update(journal).where(journal.c.row_kind == 'operation',
+                                           journal.c.finished_at.is_(None))
+                     .values(heartbeat_at=now - timedelta(seconds=tracker.heartbeat_ttl + 1)))
+    with MergeTracker(db.engine, schema=db.schema) as reader:
+        restarted = _TotalsMart(db.engine, tracker=reader, destination=handler.destination,
+                                sources=handler.sources)
+        assert restarted.run_once()
+        assert _totals(db) == {'a': 20}
+        assert not restarted.run_once()
+
+
 def test_replicator_passes_tracker_without_owning_it(db, tracker):
     from onecdc import Replicator
 
@@ -270,6 +296,9 @@ def test_replicator_creates_and_closes_default_tracker(db):
         assert rep.tracker is rep.writer.tracker
         assert rep.tracker.schema == db.schema
         assert rep._owns_tracker
+        tables = inspect(db.engine).get_table_names(schema=db.schema)
+        assert 'dbmerge_tracking' in tables
+        assert not {'onecdc_handlers', 'onecdc_writes_in_process'}.intersection(tables)
         meta = MetadataObject('Catalog_X', {'Ref_Key': 'String', 'Val': 'String'},
                               {'Ref_Key': 'String'}, object_key=None)
         rep.writer.save('Catalog_X', DataObject(meta, [{
@@ -379,14 +408,23 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
         handle = kwargs['lease_handle']
         assert handle is not None
         handle.validate(tracker)
-        calls.append(handle)
+        # dbmerge 2.8 records the destination and phase separately, and uses the
+        # active acquisition token as the journal row ID.
+        journal = tracker.table
+        with db.engine.connect() as conn:
+            lease = conn.execute(select(journal.c.schema, journal.c.table_name, journal.c.scope)
+                                 .where(journal.c.row_kind == 'lease',
+                                        journal.c.id == handle.token,
+                                        journal.c.owner.is_not(None))).one()
+        assert lease[:2] == (db.schema, class_name)
+        calls.append((lease.scope, handle.token))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(module, 'dbmerge', guarded_merge)
     handler = getattr(module, class_name)(db.engine, tracker=tracker, schema=db.schema)
     assert handler.run_once(rebuild=True)
     assert not inspect(db.engine).get_view_names(schema=db.schema)
-    assert calls
+    assert {phase for phase, _ in calls} == {'rebuild'}
     assert tracker.last_merge(class_name, schema=db.schema).changed
     with db.engine.connect() as conn:
         assert conn.scalar(text(f'SELECT sum("Zakazano") FROM "{db.schema}"."{class_name}"')) == Decimal(5)
@@ -403,7 +441,7 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
     tracker.exec(change_catalog, destination=(db.schema, 'Catalog_Nomenklatura'))
     before = len(calls)
     assert handler.run_once()
-    assert len(calls) > before
+    assert {phase for phase, _ in calls[before:]} == {'changes'}
     with db.engine.connect() as conn:
         artikuls = conn.scalars(text(f'SELECT "Artikul" FROM "{db.schema}"."{class_name}" '
                                     'WHERE "Zakazano" = 5 ORDER BY "Artikul"')).all()
@@ -458,12 +496,14 @@ def test_example_lost_pass_lease_does_not_advance_watermark(db, tracker, monkeyp
     assert _totals(db) == {}
 
 
-def test_runner_stops_other_workers_and_propagates_startup_failure(monkeypatch):
+def test_runner_stops_workers_and_restores_signals_on_failure(db, monkeypatch):
     config = Path(__file__).resolve().parent.parent / 'config'
     monkeypatch.syspath_prepend(str(config))
     namespace = runpy.run_path(str(config / 'runner_marts.py'))
     # main's globals are distinct from the dict returned by run_path.
     globals_ = namespace['main'].__globals__
+    monkeypatch.setitem(globals_, 'DB_URL', db.engine.url)
+    monkeypatch.setitem(globals_, 'DB_SCHEMA', db.schema)
     stopped = threading.Event()
 
     def fail(*args, **kwargs):
@@ -473,7 +513,12 @@ def test_runner_stops_other_workers_and_propagates_startup_failure(monkeypatch):
     monkeypatch.setattr(globals_['ZakazyKlientovGrouped'], 'run_forever',
                         lambda *args, **kwargs: stopped.wait(timeout=5))
     monkeypatch.setitem(globals_, 'request_stop', lambda *args: stopped.set())
-    with patch('signal.signal'):
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+    try:
         with pytest.raises(RuntimeError, match='worker startup'):
             namespace['main']()
+        assert all(signal.getsignal(signum) is handler for signum, handler in previous.items())
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     assert stopped.is_set()

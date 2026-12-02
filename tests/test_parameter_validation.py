@@ -13,37 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from onecdc.cron_runner import _bound
-from onecdc.handlers import Handler, as_handler
 from onecdc.replicator import _check_batch_size, _check_period_bound, _check_request_timeout
-
-
-def test_on_as_a_string_is_refused():
-    """
-    Самый молчаливый случай из всех: строка — это коллекция символов.
-
-    `frozenset("Catalog_X")` давал множество букв, обработчик регистрировался без возражений и не
-    вызывался никогда. Витрина просто не обновлялась, и понять почему было нечем.
-    """
-    class Odin(Handler):
-        NAME = 'Odin'
-        ON = "Catalog_X"
-
-        def handle(self, context):
-            pass
-
-    with pytest.raises(TypeError, match=r"ON = \['Catalog_X'\]"):
-        as_handler(Odin())
-
-
-def test_on_as_a_list_still_works():
-    class Odin(Handler):
-        NAME = 'Odin'
-        ON = ["Catalog_X"]
-
-        def handle(self, context):
-            pass
-
-    assert as_handler(Odin()).on == frozenset({"Catalog_X"})
 
 
 @pytest.mark.parametrize("raw", ['nan', 'inf', '-inf'])

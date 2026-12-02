@@ -1,67 +1,11 @@
-"""
-Текст, который потом кто-то разбирает: SQL обработчика и URL запроса к 1С.
-
-Оба случая — ошибки доверенной конфигурации, а не удалённые дыры: и схему, и имя плана обмена
-задаёт оператор. Но цена у них разная. Имя плана с особым символом даёт молчаливый простой:
-1С отвечает 400, цикл считает ошибку неустранимой и уходит в получасовую паузу. А помощник для SQL
-ломался вообще без всякой злонамеренности — на обычной регулярке в запросе витрины: он разбирал
-текст запроса через str.format. Теперь текст не разбирается, и это здесь и проверяется —
-запросами на живом PostgreSQL, а не сравнением строк.
-"""
+"""SQL примеров витрин и URL запросов к 1С."""
 
 import pytest
 
 from config.handlers import (zakazy_klientov, zakazy_klientov_clickhouse, zakazy_klientov_grouped,
                              zakazy_klientov_grouped_clickhouse)
 from onecdc.db_logs import _check_create_schema
-from onecdc.handlers import Handler, HandlerLoop
 from onecdc.replicator import _check_db_schema, _check_exchange_name
-
-
-class _Context:
-    """Минимальный HandlerContext: execute/query берут из него только движок и схему."""
-
-    def __init__(self, engine, schema):
-        self.engine = engine
-        self.schema = schema
-
-
-# --- CDC-28: SQL обработчика ---
-
-def test_a_handler_writes_the_schema_into_its_sql_itself(db):
-    """
-    Схему в свой запрос обработчик пишет сам, обычной f-строкой: `f'... "{schema}"."T" ...'`.
-    Своего механизма подстановки у библиотеки нет — execute/query берут текст как есть.
-    """
-    handler, context = Handler(), _Context(db.engine, db.schema)
-    schema = context.schema
-
-    handler.execute(context, f'CREATE TABLE "{schema}"."T" (n int)')
-    handler.execute(context, f'INSERT INTO "{schema}"."T" VALUES (:n)', n=7)
-
-    assert handler.query(context, f'SELECT n FROM "{schema}"."T"') == [(7,)]
-    # Таблица завелась именно в нашей схеме, а не в схеме по умолчанию.
-    assert handler.query(context, "SELECT table_schema FROM information_schema.tables "
-                                  "WHERE table_name = 'T'") == [(db.schema,)]
-
-
-@pytest.mark.parametrize("sql, expected", [
-    ("""SELECT ('{"k": 1}'::jsonb ->> 'k')::int""", 1),      # JSON-литерал
-    (r"""SELECT ('{"k"\:1}'::jsonb ->> 'k')::int""", 1),     # он же, без пробела после двоеточия
-    ("""SELECT ('{1,2,3}'::int[])[2]""", 2),                 # массив Postgres
-    ("""SELECT ('abc123' ~ '^[a-z]+[0-9]{3}$')::int""", 1),  # квантификатор регулярки
-])
-def test_the_query_text_is_not_parsed_on_the_way(db, sql, expected):
-    r"""
-    `str.format` разбирал весь текст запроса и падал ещё до обращения к БД — с сообщением вроде
-    `KeyError: '"k"'`, по которому не догадаться, что дело в помощнике. Первый же, кто напишет в
-    витрине регулярку или JSON, упирался в это. Текст теперь поступает до сервера нетронутым.
-
-    Двоеточие — забота уже не наша, а SQLAlchemy: в text() оно начинает параметр, поэтому
-    `'{"k":1}'` пишется как `'{"k"\:1}'` (или с пробелом после двоеточия). Обе формы здесь и
-    проверены, чтобы было видно, где чья ответственность.
-    """
-    assert Handler().query(_Context(db.engine, db.schema), sql) == [(expected,)]
 
 
 def test_the_shipped_examples_build_their_sql_the_same_way():
@@ -105,16 +49,6 @@ def test_a_normal_schema_name_passes(value):
 
 
 def test_every_path_to_the_database_checks_the_schema_name(db):
-    """
-    Проверка стоит там, где схему заводят, а не у одного вызывающего: репликатор свой параметр
-    проверяет сам, а цикл обработчиков создаётся и напрямую (см. config/runner.py).
-    """
-    def noop(context):
-        pass
-    noop.ON = ["Catalog_X"]
-
-    with pytest.raises(ValueError, match="quotes"):
-        HandlerLoop(engine=db.engine, schema='on"ecdc', handler=noop)
     with pytest.raises(ValueError, match="quotes"):
         _check_create_schema(db.engine, 'on"ecdc')
 

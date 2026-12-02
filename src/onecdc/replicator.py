@@ -39,9 +39,7 @@ from onecdc.db_logs import (DEFAULT_LOG_RETENTION_DAYS, LOAD_TYPE_CHANGES, LOAD_
 from onecdc.full_load_keys import (FullLoadKeys, drop_orphaned_keys_tables,
                                    mark_orphaned_table_part)
 from onecdc.lease import Lease, lease_engine
-from onecdc.handlers import (HandlerSignals, SOURCE_CHANGES, SOURCE_FULL_LOAD)
 from onecdc.stop_signal import StopSignal, install_signal_handlers, stop_requested
-from onecdc.write_tracker import WriteTracker
 from onecdc.logging_config import _ensure_handler, get_logger, load_mode, LOAD_MODE_CHANGES, LOAD_MODE_FULL
 
 logger = get_logger(__name__)
@@ -744,16 +742,6 @@ class Replicator:
             self.engine, self.db_schema,
             retention_days=_check_log_retention_days(log_retention_days))
 
-        # Сигналы обработчикам идут через handlers, а не через объекты: репликатору не нужны
-        # ни их код, ни общий с ними процесс (см. HandlerSignals).
-        self.handler_signals = HandlerSignals(self.engine, self.db_schema)
-        # Реестр идущих merge — в БД, а не в памяти: обработчик может считать витрину в другом
-        # процессе, и границу своего окна он обязан прижимать к нашим незавершённым merge.
-        # Он же отвечает за доставку сигнала: строка снимается одной транзакцией с сигналом,
-        # а брошенная строка — единственный след того, что сигнал не дошёл (см. _deliver_signal).
-        self.writes = WriteTracker(self.engine, self.db_schema, self._owner_label,
-                                   deliver_signal=self._deliver_signal,
-                                   heartbeat_engine=self._lease_engine)
         # Аренда узла обмена: читать изменения одного узла вправе ровно один процесс. Без неё
         # два репликатора читают и подтверждают параллельно, а подтверждение удаляет регистрации
         # изменений в самой 1С — вернуть их нечем (витрину-то всегда можно пересобрать).
@@ -860,10 +848,6 @@ class Replicator:
         # при появлении нового объекта/поля (get_metadata держит is_loaded=True).
         if not self.metadata.is_loaded:
             self.metadata.get_metadata()
-        # Оборванные записи прошлых попыток: их данные могли закоммититься, а сигнал не уйти.
-        # Разбираем ДО чтения нового пакета — повтор пакета сигнала не вернёт (второй merge
-        # ничего не изменит), а здесь след ещё есть.
-        self.writes.deliver_abandoned()
         # Время пакета считаем от чтения из 1С и до конца всех merge — это то, что реально
         # занимает цикл. Загрузка метаданных сюда не входит: она разовая и к пакету не относится.
         started = time.monotonic()
@@ -1040,7 +1024,7 @@ class Replicator:
         """
         Сохраняет объекты пакета по одному, записывая лог загрузки на каждый объект
         (onecdc_replicator_log). finish() — только после успешного save: упавший объект остаётся с
-        finished_at=NULL и не двигает границу окна обработчика. Лог здесь, а не в DBWriter,
+        finished_at=NULL. Лог здесь, а не в DBWriter,
         потому что только тут есть контекст обмена (exchange_name/message_no).
 
         Порядок сохранения — справочники → документы → регистры (save_order_key): документы ссылаются
@@ -1055,16 +1039,12 @@ class Replicator:
                                                key=lambda kv: save_order_key(kv[0])):
             log_id = self.onecdc_replicator_log.start(
                 self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES)
-            table_name = self._handler_key(object_name)
-            # Сигнал снимает строку реестра — он внутри блока, а не после него: пока строка есть,
-            # обязанность сообщить об изменении не исполнена, и оборванная запись видна.
-            with self.writes.track(table_name, SOURCE_CHANGES) as tracked:
-                tracked.result = self.writer.save(
-                    object_name, data_object,
-                    always_touch=self._under_full_load(object_name, claimed))
-                # Одно сохранение на строку лога: счётчики и завершение — одним запросом.
-                self.onecdc_replicator_log.write_result(log_id, tracked.result, finish=True)
-                self._warn_about_new_columns(table_name, tracked.result)
+            table_name = self.name_mapper.map_object_name(object_name)
+            result = self.writer.save(
+                object_name, data_object,
+                always_touch=self._under_full_load(object_name, claimed))
+            self.onecdc_replicator_log.write_result(log_id, result, finish=True)
+            self._warn_about_new_columns(table_name, result)
 
     def _under_full_load(self, object_name: str, claimed: set[str]) -> bool:
         """
@@ -1078,39 +1058,6 @@ class Replicator:
             return True
         owner = self.metadata.owner_of(object_name)
         return owner is not None and owner in claimed
-
-    def _handler_key(self, object_name: str) -> str:
-        """
-        Имя таблицы объекта в БД — под ним объект и известен обработчикам (см. Handler.ON).
-        Подписка идёт по имени таблицы, а не по имени объекта 1С, потому что обработчик пишет SQL
-        по таблицам: имя 1С он в глаза не видит, а транслит стоит у него в запросе.
-        """
-        return self.name_mapper.map_object_name(object_name)
-
-    def _deliver_signal(self, conn, table_name: str, source: str | None, result,
-                        forced: bool) -> None:
-        """
-        Сообщает обработчикам, что таблица изменилась. Вызывает реестр идущих merge — в той же
-        транзакции, в которой снимает строку записи (см. WriteTracker._finish): иначе между
-        коммитом данных и сигналом помещается сбой, а повтор пакета сигнала не восстановит —
-        второй merge ничего не изменит, и пакет молча подтвердится.
-
-        Обычно сигналим, только если merge реально что-то сделал: 1С регистрирует изменение
-        объекта на любую перезапись, и в пакет поступает масса записей, идентичных тому, что уже
-        лежит в БД (шумные поля при сравнении не учитываются, см. DBWriter._noisy_fields).
-        Обработчик всё равно выбирает данные сам, и на пустом прогоне его SELECT вернул бы пусто.
-
-        forced=True — разбор брошенной строки: там неизвестно, что сделал прерванный merge и
-        сделал ли что-нибудь, поэтому сигналим безусловно. Лишний сигнал безвреден, он
-        идемпотентен.
-
-        Сообщаем через БД: ставим метку update_requested_at в onecdc_handlers тем, у кого эта таблица
-        есть в update_on. Ни объектов обработчиков, ни их кода репликатору для этого не нужно,
-        поэтому они могут работать в другом процессе или контейнере.
-        """
-        if not forced and (result is None or _rows_modified(result) <= 0):
-            return
-        self.handler_signals.signal(table_name, source or SOURCE_CHANGES, conn=conn)
 
     @staticmethod
     def _warn_about_new_columns(table_name: str, result) -> None:
@@ -1400,19 +1347,16 @@ class Replicator:
             # строки, записанные предыдущей страницей, выглядели как чужое свежее изменение,
             # и остаток группы молча не вставлялся (87 строк в 1С → 84 в БД).
             #
-            # Не «сейчас», а граница по реестру незавершённых merge — та же, к которой
-            # прижимается окно обработчика (WriteTracker.boundary). merged_on штампуется внутри
+            # Не «сейчас», а граница по журналу dbmerge. merged_on штампуется внутри
             # merge-транзакции, а коммитится позже: чужой merge, начавшийся до нашего чтения и
             # закоммиченный после, оставил бы merged_on левее «сейчас», guard счёл бы строку
             # старой, и снимок затёр бы свежее изменение. Брошенные строки реестра границу не
-            # держат — их отсекает отметка живости (MERGE_HEARTBEAT_TTL), поэтому умерший процесс
-            # тормозит выгрузку максимум на TTL, а не навсегда. Свои же записи помехой не
-            # становятся: строка реестра живёт до коммита, а страницы пишутся последовательно —
-            # к этому моменту нашей строки в реестре уже нет.
+            # держат после истечения heartbeat TTL. Предыдущая страница уже завершила запись.
             # Таблицы объекта считаются на страницу, а не один раз на прогон: табличная часть
             # может появиться в метаданных уже по ходу выгрузки (их перечитывает data_reader), и
             # тогда её merge не держал бы границу. Обращение локальное, в сеть не ходит.
-            page_started_at = self.writes.boundary(self._full_load_tables(object_name))
+            page_started_at = self.tracker.safe_boundary(
+                self._full_load_tables(object_name), schema=self.db_schema or '')
             # Параметры запроса — ДО его отправки: это единственный момент, когда их видно у
             # запроса, который не вернётся. Размер страницы подбирается по весу ответа и
             # опускается отказами, поэтому $top в строке — фактический, а не batch_size.
@@ -1484,19 +1428,11 @@ class Replicator:
                 keys.add(self._page_keys(object_name, reader))
             for obj_name, data_object in reader.items():
                 # Много страниц/объектов пишутся в одну строку лога — счётчики суммируются в БД.
-                table_name = self._handler_key(obj_name)
-                # Сигнал на каждую страницу, а не один в конце прогона: это метка времени в одной
-                # колонке (onecdc_handlers.update_requested_at), а не очередь событий, — тысяча
-                # страниц тысячу раз перепишет ту же метку, а не выстроит тысячу вызовов. Зато
-                # витрина начинает наполняться после первой же страницы, а не через часы, когда
-                # выгрузка закончится. Ставит его выход из блока, одной транзакцией со снятием
-                # строки реестра.
-                with self.writes.track(table_name, SOURCE_FULL_LOAD) as tracked:
-                    result = self.writer.save(obj_name, data_object,
-                                              full_load_started_at=page_started_at)
-                    tracked.result = result
-                    self.onecdc_replicator_log.write_result(log_id, result)
-                    self._warn_about_new_columns(table_name, result)
+                table_name = self.name_mapper.map_object_name(obj_name)
+                result = self.writer.save(obj_name, data_object,
+                                          full_load_started_at=page_started_at)
+                self.onecdc_replicator_log.write_result(log_id, result)
+                self._warn_about_new_columns(table_name, result)
                 rows_modified += _rows_modified(result)
             total += page
             pages += 1
@@ -1745,7 +1681,7 @@ class Replicator:
         таблицы такое. Нечего убирать — один запрос к каталогу.
         """
         drop_orphaned_keys_tables(self.engine, self.db_temp_schema or self.db_schema)
-        return FullLoadKeys(self.engine, target_table_name=self._handler_key(object_name),
+        return FullLoadKeys(self.engine, target_table_name=self.name_mapper.map_object_name(object_name),
                             key_columns=self._primary_key_columns(object_name),
                             schema=self.db_temp_schema or self.db_schema)
 
@@ -1776,7 +1712,7 @@ class Replicator:
         выгрузкой её нового периода. Почему переспрашивать перестали — см. DESIGN.md,
         «Пропавшие строки».
         """
-        table_name = self._handler_key(object_name)
+        table_name = self.name_mapper.map_object_name(object_name)
         try:
             target = self.writer.target_table(table_name)
         except NoSuchTableError:
@@ -1800,32 +1736,19 @@ class Replicator:
                          "object without a period to mark its missing rows",
                          object_name, target.name, date_column)
             return 0
-        with self.writes.track(table_name, SOURCE_FULL_LOAD) as tracked:
-            reset_values = self._resource_reset_values(object_name, target)
+        reset_values = self._resource_reset_values(object_name, target)
 
-            def mark_missing():
-                return keys.mark_missing(target, started_at, mark_field,
-                                         reset_values=reset_values, scope=scope)
+        def mark_missing():
+            return keys.mark_missing(target, started_at, mark_field,
+                                     reset_values=reset_values, scope=scope)
 
-            if self.writer.tracker is None:
-                marked = mark_missing()
-            else:
-                _, marked = self.writer.tracker.exec(
-                    mark_missing, destination=(target.schema, target.name), scope=SOURCE_FULL_LOAD)
-            # Строка пишется и при нуле: ноль — это нормальный и даже желанный исход (всё, что
-            # лежит в БД, нашлось и в 1С), но отличить его от «механизм не отработал» по молчанию
-            # нельзя. Собранные ключи рядом: если их заметно меньше, чем строк в таблице, пометка
-            # сделала ровно то, чего от неё ждут, и видно почему.
-            logger.info("Full load of %s: missing rows checked against %s collected keys%s — "
-                        "%s rows marked deleted", object_name, keys.collected,
-                        '' if scope is None else ' within the loaded period', marked)
-            if marked:
-                # В журнал пометка идёт как deleted_row_count — тем же счётчиком, которым dbmerge
-                # считает строки, помеченные удалёнными. Он же решает, нужен ли сигнал: пометка —
-                # такое же изменение строк, как merge.
-                tracked.result = _marked_result(marked)
-                if log_id is not None:
-                    self.onecdc_replicator_log.write_result(log_id, tracked.result)
+        _, marked = self.tracker.exec(
+            mark_missing, destination=(target.schema, target.name), scope='full_load')
+        logger.info("Full load of %s: missing rows checked against %s collected keys%s — "
+                    "%s rows marked deleted", object_name, keys.collected,
+                    '' if scope is None else ' within the loaded period', marked)
+        if marked and log_id is not None:
+            self.onecdc_replicator_log.write_result(log_id, _marked_result(marked))
         # Владелец исчез — его табличные части обязаны разделить судьбу. Отдельным шагом, потому
         # что в ключах прогона их нет: они поступают вложенно и заменяются группой при приходе
         # владельца, а он не пришёл.
@@ -1840,13 +1763,12 @@ class Replicator:
         Идёт после пометки владельца: не помеченный владелец своих частей не тянет, поэтому
         решение принимается один раз и в одном месте.
 
-        У каждой части своя таблица и свои подписчики, поэтому и строка реестра, и сигнал у неё
-        свои (см. CDC-07: сигнал снимает строку одной с ней транзакцией).
+        Пометка каждой части регистрируется в dbmerge отдельно, под именем её таблицы.
         """
         owner_key = list(self._primary_key_columns(object_name))
         total = 0
         for part_name in self._table_parts_of(object_name):
-            part_table_name = self._handler_key(part_name)
+            part_table_name = self.name_mapper.map_object_name(part_name)
             try:
                 part = Table(part_table_name, MetaData(), schema=self.db_schema,
                              autoload_with=self.engine)
@@ -1862,15 +1784,15 @@ class Replicator:
                                "its rows cannot be marked", object_name, part_name)
                 continue
             mark_field = self.name_mapper.map_field_name(IS_DELETED_OR_EMPTY_FIELD, part_name)
-            with self.writes.track(part_table_name, SOURCE_FULL_LOAD) as tracked:
-                marked = mark_orphaned_table_part(
-                    self.engine, part, target, link, owner_key, started_at, mark_field)
-                if marked:
-                    logger.info("Full load of %s: %s rows of %s were marked deleted — their "
-                                "owner is gone from 1C", object_name, marked, part_name)
-                    tracked.result = _marked_result(marked)
-                    if log_id is not None:
-                        self.onecdc_replicator_log.write_result(log_id, tracked.result)
+            _, marked = self.tracker.exec(
+                lambda: mark_orphaned_table_part(
+                    self.engine, part, target, link, owner_key, started_at, mark_field),
+                destination=(part.schema, part.name), scope='full_load')
+            if marked:
+                logger.info("Full load of %s: %s rows of %s were marked deleted — their "
+                            "owner is gone from 1C", object_name, marked, part_name)
+                if log_id is not None:
+                    self.onecdc_replicator_log.write_result(log_id, _marked_result(marked))
             total += marked
         return total
 
@@ -2040,7 +1962,7 @@ class Replicator:
         prefix = object_name + '_'
         names = [name for name in self.metadata.keys()
                  if name == object_name or name.startswith(prefix)]
-        return [self._handler_key(name) for name in names]
+        return [self.name_mapper.map_object_name(name) for name in names]
 
     def _full_load_key(self, object_name: str) -> list[str]:
         """
@@ -2089,9 +2011,6 @@ class Replicator:
         self._stop_signal = stop
         logger.info("Starting replication loop (interval=%ss, max_iterations=%s, timeout=%ss)",
                     interval, max_iterations, self._request_timeout)
-        # Отметку живости незавершённых merge ведёт сам реестр (WriteTracker), а не этот
-        # цикл: строки появляются и в одиночном run_once, и в вызванном руками full_load, где
-        # никакого цикла нет.
         self._replication_loop(stop, interval, max_iterations, max_backoff)
         logger.info("Replication loop stopped")
 
@@ -2169,7 +2088,6 @@ class Replicator:
         with ExitStack() as cleanup:
             if self._owns_tracker:
                 cleanup.callback(self.tracker.close)
-            cleanup.callback(self.writes.close)
             cleanup.callback(self._full_load_claim.close)
             cleanup.callback(self._node_lease.close)
             self._node_lease.release(self._queue_guid)

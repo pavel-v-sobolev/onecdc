@@ -50,7 +50,7 @@ class FullLoadCron:
                  date_field: str | None = None,
                  date_from: DateBound = None, date_to: DateBound = None,
                  batch_size: int = 1000, full_history_on_first_run: bool = True):
-        # Перехват SIGTERM/SIGINT — по той же причине, что у Replicator и HandlerLoop: run_forever
+        # Перехват SIGTERM/SIGINT — по той же причине, что у Replicator: run_forever
         # уходит в пул потоков, а поставить перехват можно только из главного (см. stop_signal).
         install_signal_handlers(quiet=False)
 

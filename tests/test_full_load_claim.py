@@ -63,17 +63,16 @@ def test_owner_is_unique_per_replicator(db):
     assert str(os.getpid()) in first._full_load_claim.owner
 
 
-def test_close_stops_full_load_and_write_heartbeats(db):
+def test_close_stops_full_load_and_tracker_heartbeats(db):
     rep = _replicator(db)
     try:
         with rep.claim_full_load(OBJECT) as claimed:
             assert claimed
-        with rep.writes.track(OBJECT):
-            pass
+        rep.tracker.exec(lambda: False, destination=(db.schema, OBJECT))
     finally:
         rep.close()
 
-    for component in (rep._full_load_claim, rep.writes):
+    for component in (rep._full_load_claim, rep.tracker):
         assert component._closed.is_set()
         thread = component._heartbeat_thread
         assert thread is None or not thread.is_alive()
@@ -304,13 +303,11 @@ def test_the_heartbeat_does_not_compete_with_the_pages_for_connections(db):
     rep.metadata._sync_objects([OBJECT])
     try:
         assert rep._full_load_claim._heartbeat_engine is rep._lease_engine
-        assert rep.writes._heartbeat_engine is rep._lease_engine
         assert rep._lease_engine is not engine, 'иначе изоляции нет'
 
         assert rep._full_load_claim.claim(OBJECT)
         with engine.connect(), engine.connect():    # пул занят целиком
             rep._full_load_claim.heartbeat()        # а отметка всё равно проходит
-            rep.writes.heartbeat()
         assert _owner(rep) == rep._full_load_claim.owner
     finally:
         rep.close()

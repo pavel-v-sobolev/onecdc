@@ -23,9 +23,10 @@ CATALOG = "Catalog_X"
 REGISTER = "InformationRegister_R"
 
 
-def _replicator(db):
+def _replicator(db, *, tracker=None):
     rep = Replicator(odata_url="http://x", odata_auth=None, exchange_name="E",
-                     queue_guid=TEST_QUEUE_GUID, engine=db.engine, db_schema=db.schema)
+                     queue_guid=TEST_QUEUE_GUID, engine=db.engine, db_schema=db.schema,
+                     tracker=tracker)
     rep.metadata.is_loaded = True
     rep.metadata[CATALOG] = MetadataObject(
         CATALOG, {"Ref_Key": "String", "Val": "String", "Date": "DateTime"},
