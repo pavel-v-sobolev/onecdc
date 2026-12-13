@@ -203,9 +203,6 @@ class ZakazyKlientovGrouped(MartHandler):
         source = REBUILD_SOURCE_SQL.format(schema=schema)
         for (period,) in self.query(context, REBUILD_BLOCKS_SQL.format(schema=schema)):
             label = period.strftime('%Y-%m')
-            if context.rebuild_from and label <= context.rebuild_from:
-                continue                  # этот месяц уже посчитан до перезапуска процесса
-
             with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=context.destination[0],
                          source_query=source, delete_mode='delete') as merge:
@@ -240,7 +237,7 @@ def main() -> None:
         with MergeTracker(engine, schema=schema) as tracker:
             mart = ZakazyKlientovGrouped(engine, tracker=tracker, schema=schema)
             if not mart.run_once(rebuild=True):
-                logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+                logging.getLogger(__name__).warning('Пересборка не выполнена; повторите запуск')
     finally:
         engine.dispose()
 

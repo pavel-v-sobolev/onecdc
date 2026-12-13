@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS "ix_AccumulationRegister_ZakazyKlientov_Period" ON
 """
 
 
-# Метки YYYY-MM сортируются хронологически и позволяют возобновить пересборку.
+# Метки YYYY-MM задают порядок блоков; dbmerge выводит их в журнал.
 REBUILD_BLOCKS_SQL = """
 SELECT DISTINCT to_char(date_trunc('month', "Period"), 'YYYY-MM') AS label,
        date_trunc('month', "Period")::date AS begins,
@@ -129,15 +129,11 @@ class ZakazyKlientov(MartHandler):
         schema = context.destination[0] or 'public'
         source = REBUILD_SOURCE_SQL.format(schema=schema)
         for label, begin, end in self.query(context, REBUILD_BLOCKS_SQL.format(schema=schema)):
-            if context.rebuild_from and label <= context.rebuild_from:
-                continue                      # этот месяц уже посчитан до перезапуска процесса
-
             with dbmerge(context.engine, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=context.destination[0],
                          source_query=source) as merge:
                 period = merge.source_table.c["Period"]
                 # Пустые наборы регистра тоже представлены строками: Period у них NULL.
-                # Отдельная метка сортируется до месяцев и поддерживает resume.
                 condition = (period.is_(None) if label == '0000-00' else
                              and_(period >= begin, period < end))
                 merge.exec(source_condition=condition)
@@ -170,7 +166,7 @@ def main() -> None:
         with MergeTracker(engine, schema=schema) as tracker:
             mart = ZakazyKlientov(engine, tracker=tracker, schema=schema)
             if not mart.run_once(rebuild=True):
-                logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+                logging.getLogger(__name__).warning('Пересборка не выполнена; повторите запуск')
     finally:
         engine.dispose()
 

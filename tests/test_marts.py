@@ -118,6 +118,7 @@ def test_totals_handle_updates_moves_soft_and_hard_deletes(db, tracker):
     orders, handler, write = _orders(db, tracker)
     loop = handler.loop()
     try:
+        assert not loop.run_if_pending()  # Initialize the incremental watermark.
         write(insert(orders).values([
             {'id': 1, 'customer_id': 'a', 'amount': 10},
             {'id': 2, 'customer_id': 'a', 'amount': 20}]))
@@ -140,20 +141,18 @@ def test_totals_handle_updates_moves_soft_and_hard_deletes(db, tracker):
         loop.close()
 
 
-def test_rebuild_failure_keeps_resume_state_and_watermark(db, tracker):
+def test_failed_queued_rebuild_keeps_request_and_watermark(db, tracker):
     orders, handler, write = _orders(db, tracker)
     write(insert(orders).values(id=1, customer_id='a', amount=10))
+    assert handler.run_once(rebuild=True)
     loop = handler.loop()
     try:
-        assert loop.run_if_pending()
         before = tracker.watermark('totals', schema=db.schema)
         request_rebuild(db.engine, handler.destination, schema=db.schema)
         with patch.object(handler, 'process_changes', side_effect=RuntimeError('fail')):
             with pytest.raises(RuntimeError, match='fail'):
                 loop.run_if_pending()
-        # dbmerge consumes the request by persisting an active rebuild cursor.
-        # A failed block must resume even though the request flag is already clear.
-        assert loop._rebuild_cursor() == ''
+        assert rebuild_requested(db.engine, handler.destination, schema=db.schema)
         assert tracker.watermark('totals', schema=db.schema) == before
         assert loop.run_if_pending()
         assert not rebuild_requested(db.engine, handler.destination, schema=db.schema)
@@ -252,7 +251,7 @@ def test_writer_failure_leaves_unfinished_operation_for_recovery(db, tracker):
 def test_mart_recovers_a_committed_write_without_a_finished_journal_record(db, tracker):
     orders, handler, write = _orders(db, tracker)
     write(insert(orders).values(id=1, customer_id='a', amount=10))
-    assert handler.run_once()
+    assert handler.run_once(rebuild=True)
 
     def interrupted_write():
         with db.engine.begin() as conn:
@@ -422,7 +421,10 @@ def test_postgres_examples_track_and_borrow_pass_lease(db, tracker, monkeypatch,
 
     monkeypatch.setattr(module, 'dbmerge', guarded_merge)
     handler = getattr(module, class_name)(db.engine, tracker=tracker, schema=db.schema)
+    assert not handler.run_once()  # No automatic backfill for a new mart.
+    assert not calls
     assert handler.run_once(rebuild=True)
+    assert not rebuild_requested(db.engine, handler.destination, schema=db.schema)
     assert not inspect(db.engine).get_view_names(schema=db.schema)
     assert {phase for phase, _ in calls} == {'rebuild'}
     assert tracker.last_merge(class_name, schema=db.schema).changed
@@ -481,6 +483,9 @@ def test_example_lost_pass_lease_does_not_advance_watermark(db, tracker, monkeyp
     from dbmerge import LeaseLost
 
     orders, handler, write = _orders(db, tracker)
+    assert not handler.run_once()
+    before = tracker.watermark('totals', schema=db.schema)
+    assert before is not None
     write(insert(orders).values(id=1, customer_id='a', amount=10))
     original = dbmerge
 
@@ -492,7 +497,7 @@ def test_example_lost_pass_lease_does_not_advance_watermark(db, tracker, monkeyp
     monkeypatch.setattr(sys.modules[__name__], 'dbmerge', lose_lease)
     with pytest.raises(LeaseLost):
         handler.run_once()
-    assert tracker.watermark('totals', schema=db.schema) is None
+    assert tracker.watermark('totals', schema=db.schema) == before
     assert _totals(db) == {}
 
 

@@ -201,9 +201,6 @@ class ZakazyKlientovGroupedClickHouse(MartHandler):
         source = REBUILD_SOURCE_SQL.format(source_database=self.source_database)
         for period in sorted(months):
             label = period.strftime('%Y-%m')
-            if context.rebuild_from and label <= context.rebuild_from:
-                continue                  # этот месяц уже посчитан до перезапуска процесса
-
             with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientovGrouped", schema=self.database,
                          source_query=source, delete_mode='delete') as merge:
@@ -244,7 +241,7 @@ def main() -> None:
                 mart = ZakazyKlientovGroupedClickHouse(engine, clickhouse, source_database,
                                                      tracker=tracker, schema=schema)
                 if not mart.run_once(rebuild=True):
-                    logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+                    logging.getLogger(__name__).warning('Пересборка не выполнена; повторите запуск')
         finally:
             clickhouse.dispose()
     finally:

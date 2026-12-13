@@ -69,6 +69,10 @@ def clickhouse(db):
     try:
         yield ClickHouseDB(engine=engine, database=database, source_database=source_database)
         assert not inspect(db.engine).get_view_names(schema=db.schema)
+        with engine.connect() as conn:
+            assert not conn.scalar(text(
+                "SELECT count() FROM system.tables WHERE database = :database AND engine LIKE '%View'"
+            ), {'database': database})
     finally:
         with engine.begin() as conn:
             conn.execute(text(f"DROP DATABASE IF EXISTS `{source_database}`"))
@@ -157,6 +161,11 @@ def _loop(db, handler, loops):
     return loop
 
 
+def _rebuild(db, loop):
+    request_rebuild(db.engine, loop.destination, schema=db.schema)
+    assert loop.run_if_pending()
+
+
 def _run(db, loop, *changed_tables):
     """
     Записать изменение в журнал dbmerge и выполнить один проход витрины.
@@ -195,8 +204,8 @@ def test_row_mart_follows_the_register_and_a_late_catalog(db, clickhouse, tracke
                                               clickhouse.database, tracker=tracker, schema=db.schema), loops)
     columns = ["Recorder", "LineNumber", "Period", "Zakazano", "Artikul", "is_deleted_or_empty"]
 
-    # Первый прогон — пересборка по месяцам. Номенклатура ещё не загружена: артикула нет.
-    _run(db, loop)
+    # Явная пересборка по месяцам. Номенклатура ещё не загружена: артикула нет.
+    _rebuild(db, loop)
     assert sorted(_mart(clickhouse, "ZakazyKlientov", columns)) == sorted([
         (order, 1, datetime(2026, 6, 7, 10, 15, 30), Decimal('5'), None, False),
         (order, 2, datetime(2026, 6, 7, 10, 15, 30), Decimal('-2'), None, False),
@@ -313,7 +322,7 @@ def test_grouped_increment_reloads_other_documents_in_the_same_group(db, clickho
 
     loop = _loop(db, ZakazyKlientovGroupedClickHouse(db.engine, clickhouse.engine, clickhouse.source_database,
                                                          clickhouse.database, tracker=tracker, schema=db.schema), loops)
-    _run(db, loop)
+    _rebuild(db, loop)
     _sql(db, 'UPDATE "{s}"."AccumulationRegister_ZakazyKlientov" '
              'SET "Zakazano" = 8, "merged_on" = clock_timestamp() WHERE "Recorder" = :ref', ref=first)
     _run(db, loop)
@@ -337,7 +346,7 @@ def test_grouped_mart_moves_groups_with_their_document(db, clickhouse, tracker, 
                                                          clickhouse.database, tracker=tracker, schema=db.schema), loops)
 
     # Документ late ещё не поступил: его строки в группе-заглушке ('', 0) с месяцем 1900-01.
-    _run(db, loop)
+    _rebuild(db, loop)
     assert _mart(clickhouse, "ZakazyKlientovGrouped", GROUPED_COLUMNS) == [
         ('', 0, 'A-1', Decimal('5'), date(1900, 1, 1)),
         ('', 0, 'A-2', Decimal('2'), date(1900, 1, 1)),
@@ -388,7 +397,7 @@ def test_grouped_rebuild_replaces_whole_months(db, clickhouse, tracker, loops):
 
     loop = _loop(db, ZakazyKlientovGroupedClickHouse(db.engine, clickhouse.engine, clickhouse.source_database,
                                                          clickhouse.database, tracker=tracker, schema=db.schema), loops)
-    _run(db, loop)
+    _rebuild(db, loop)
 
     # Лишние строки в витрине: группа месяца, который в источнике есть, и месяц, которого нет.
     with clickhouse.engine.begin() as conn:
@@ -398,7 +407,6 @@ def test_grouped_rebuild_replaces_whole_months(db, clickhouse, tracker, loops):
             f"('X-9', 1960, 'Q', 1, '1960-06-01', [], now64(6)), "
             f"('X-8', 2020, 'Q', 1, '2020-01-01', [], now64(6))"))
 
-    request_rebuild(db.engine, loop.destination, schema=db.schema)
-    _run(db, loop)
+    _rebuild(db, loop)
     assert _mart(clickhouse, "ZakazyKlientovGrouped", GROUPED_COLUMNS) == [
         ('Z-1', 1960, 'A-1', Decimal('5'), date(1960, 6, 1))]

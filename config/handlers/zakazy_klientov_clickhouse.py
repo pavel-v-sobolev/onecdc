@@ -129,15 +129,11 @@ class ZakazyKlientovClickHouse(MartHandler):
         blocks = REBUILD_BLOCKS_SQL.format(schema=context.destination[0] or 'public')
         source = REBUILD_SOURCE_SQL.format(source_database=self.source_database)
         for label, begin, end in self.query(context, blocks):
-            if context.rebuild_from and label <= context.rebuild_from:
-                continue                      # этот месяц уже посчитан до перезапуска процесса
-
             with dbmerge(self.clickhouse, tracker=context.tracker,
                          lease_handle=context.lease_handle, table_name="ZakazyKlientov", schema=self.database,
                           source_query=source) as merge:
                 period = merge.source_table.c["Period"]
                 # Пустые наборы регистра тоже представлены строками: Period у них NULL.
-                # Отдельная метка сортируется до месяцев и поддерживает resume.
                 condition = (period.is_(None) if label == '0000-00' else
                              and_(period >= begin, period < end))
                 merge.exec(source_condition=condition)
@@ -171,7 +167,7 @@ def main() -> None:
             with MergeTracker(engine, schema=schema) as tracker:
                 mart = ZakazyKlientovClickHouse(engine, clickhouse, source_database, tracker=tracker, schema=schema)
                 if not mart.run_once(rebuild=True):
-                    logging.getLogger(__name__).warning('Пересборка запрошена, но не выполнена в этом процессе')
+                    logging.getLogger(__name__).warning('Пересборка не выполнена; повторите запуск')
         finally:
             clickhouse.dispose()
     finally:
