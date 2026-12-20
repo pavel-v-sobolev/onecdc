@@ -30,16 +30,14 @@
 tracker со своей схемой:
 
 ```python
-from contextlib import closing
-
 from dbmerge import MergeTracker
 from onecdc import Replicator
 
 # engine, odata_url и auth задаёт приложение; схема service уже существует.
 with (
     MergeTracker(engine, schema="service") as tracker,
-    closing(Replicator(odata_url=odata_url, odata_auth=auth, engine=engine,
-                       db_schema="source", tracker=tracker)) as rep,
+    Replicator(odata_url=odata_url, odata_auth=auth, engine=engine,
+               db_schema="source", tracker=tracker) as rep,
 ):
     rep.full_load("Catalog_Контрагенты")
 ```

@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [2.3.0] — 2026-12-20
+
+### Added
+- `Replicator` поддерживает `with` без `contextlib.closing`: выход из блока вызывает
+  `close()` и не подавляет исключения. Переданный извне `MergeTracker` остаётся открытым.
+
 ### Changed
 - Обновлена минимальная версия dbmerge до 2.10.0. Для наполнения новой витрины историей
   нужна явная пересборка; повтор пересборки после сбоя начинается с первого блока.
@@ -979,6 +985,7 @@
   приходит транзитом через `dbmerge` и на каждом merge пишет INFO о диалекте и транзакционном DDL.
   Логгер самого `dbmerge` не трогается. Если логирование настроило приложение, уровни не меняются.
 
+[2.3.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.3.0
 [2.2.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.2.0
 [2.1.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.1.0
 [2.0.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.0.0

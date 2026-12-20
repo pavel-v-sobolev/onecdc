@@ -2076,6 +2076,12 @@ class Replicator:
         self._keep_node_lease = False
         self.close()
 
+    def __enter__(self) -> "Replicator":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
     def close(self) -> None:
         """
         Освободить аренду узла обмена и остановить фоновые потоки отметок активности.

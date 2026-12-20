@@ -663,10 +663,9 @@ def test_page_timestamp_is_clamped_to_unfinished_merges(db, monkeypatch):
         saved.append(full_load_started_at) or _ZERO_RESULT)
 
     # Чужой merge в ту же таблицу, ещё не закоммиченный: его строки другим процессам не видны.
-    from contextlib import closing
     from dbmerge import MergeTracker
 
-    with closing(rep), MergeTracker(db.engine, schema=db.schema) as other_tracker:
+    with rep, MergeTracker(db.engine, schema=db.schema) as other_tracker:
         record, _ = other_tracker.exec(
             lambda: rep.full_load("Catalog_X", batch_size=10),
             destination=(db.schema, "Catalog_X"))

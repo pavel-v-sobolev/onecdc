@@ -279,11 +279,23 @@ def test_replicator_passes_tracker_without_owning_it(db, tracker):
 
     rep = Replicator(odata_url='http://x', odata_auth=None, engine=db.engine,
                      db_schema=db.schema, tracker=tracker)
-    try:
+    with rep as entered:
+        assert entered is rep
         assert rep.writer.tracker is tracker
-    finally:
-        rep.close()
     tracker.exec(lambda: True, destination=(db.schema, 'orders'))
+
+
+def test_replicator_context_closes_owned_tracker_on_exception(db):
+    from onecdc import Replicator
+
+    error = RuntimeError('full load failed')
+    with pytest.raises(RuntimeError) as caught:
+        with Replicator(odata_url='http://x', odata_auth=None, engine=db.engine,
+                        db_schema=db.schema) as rep:
+            raise error
+
+    assert caught.value is error
+    assert rep.tracker._closed.is_set()
 
 
 def test_replicator_creates_and_closes_default_tracker(db):
