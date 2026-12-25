@@ -54,6 +54,16 @@ class ChangeReader(DataReader):
     read_changes заполняет объекты данными текущего пакета. notify_changes_received
     подтверждает его номер в 1С и удаляет соответствующие регистрации изменений.
     Вызывающий обязан завершить сохранение и проверить владение узлом до подтверждения.
+
+    Args:
+        odata_url: Корневой URL OData-публикации 1С.
+        exchange_name: Имя плана обмена без префикса `ExchangePlan_`.
+        queue_guid: `Ref_Key` принимающего узла плана обмена.
+        metadata: Общий `MetadataReader` с описаниями объектов и ключей.
+        odata_auth: Пара (пользователь, пароль); `None` — без аутентификации.
+        request_timeout: HTTP-таймаут в секундах; `None` — (60, 900) для соединения и чтения.
+            Для подтверждения пакета отдельно применяется (30, 30).
+        max_response_bytes: Предел размера пакета изменений в байтах; `None` снимает ограничение.
     """
 
     def __init__(self, odata_url: str, exchange_name: str, queue_guid: str,
@@ -122,6 +132,7 @@ class ChangeReader(DataReader):
                     ''.join(f'\n    {name}: {n} entries' for name, n in parsed.items()))
 
     def rows_read(self) -> int:
+        """Вернуть число разобранных строк, включая строки пакета физических удалений."""
         return super().rows_read() + sum(batch.data_length for batch in self.deletions.values())
 
     def _read_deletions(self, refs: dict[str, set[UUID]]) -> None:

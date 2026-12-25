@@ -156,6 +156,10 @@ class NameMapper:
     Без engine — offline (см. NameMapper.offline): считается только первый кандидат, реестр не
     читается и не пишется. Годится там, где базы рядом нет и коллизии не важны (экспорт в JSON,
     подсказки в текстах ошибок); данные в БД через такой маппер писать нельзя.
+
+    Args:
+        engine: SQLAlchemy Engine для реестра имён; `None` — режим без обращения к БД.
+        schema: Схема реестра `onecdc_name_claims`; `None` — схема БД по умолчанию.
     """
 
     def __init__(self, engine: Engine | None = None, schema: str | None = None):

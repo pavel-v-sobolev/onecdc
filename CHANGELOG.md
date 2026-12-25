@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [2.3.2] — 2026-12-25
+
+### Changed
+- Описаны аргументы конструкторов экспортируемых классов OneCDC и публичных методов
+  `Replicator` и `FullLoadCron` в docstring для подсказок IDE. Сигнатуры и поведение не изменились.
+- Документация различает `DeletionMark`, физическое удаление документов и справочников
+  (`deleted-entry`) и изменения наборов движений. На живой 1С подтверждено, что GUID
+  физически удалённых объектов остаются в пакете обмена, хотя прямой GET возвращает `404`.
+
 ## [2.3.1] — 2026-12-25
 
 ### Fixed
@@ -994,6 +1003,7 @@
   приходит транзитом через `dbmerge` и на каждом merge пишет INFO о диалекте и транзакционном DDL.
   Логгер самого `dbmerge` не трогается. Если логирование настроило приложение, уровни не меняются.
 
+[2.3.2]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.3.2
 [2.3.1]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.3.1
 [2.3.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.3.0
 [2.2.0]: https://github.com/pavel-v-sobolev/onecdc/releases/tag/v2.2.0

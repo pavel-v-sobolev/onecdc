@@ -219,6 +219,15 @@ class MetadataReader(UserDict):
     Читает $metadata, раздаёт имена колонок через NameMapper и ведёт таблицу
     onecdc_metadata_objects: когда объект выгружался целиком, кто выгружает его сейчас, заказана
     ли выгрузка. Объекты лежат в самом ридере по полному имени, поэтому он UserDict.
+
+    Args:
+        odata_url: Корневой URL OData-публикации 1С.
+        odata_auth: Пара (пользователь, пароль); `None` — без аутентификации.
+        request_timeout: HTTP-таймаут в секундах; `None` — (60, 900) для соединения и чтения.
+        engine: SQLAlchemy Engine целевой БД; `None` — читать метаданные без реестра в БД.
+        schema: Схема реестра в БД; `None` — схема по умолчанию.
+        temp_schema: Сохраняется для совместимости; не задаёт схему таблиц при записи реестра.
+        name_mapper: Общий `NameMapper`; при `None` создаётся из `engine` и `schema`.
     """
 
     def __init__(self, odata_url:str, odata_auth: tuple[str, str] | None = None,

@@ -12,7 +12,9 @@ from pathlib import Path
 
 import pytest
 
+import onecdc
 from onecdc import FullLoadCron, Replicator
+from onecdc.replicator import FullLoadBusy
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / 'src' / 'onecdc'
@@ -43,6 +45,38 @@ def test_the_documented_constructor_matches_the_code(cls):
     actual = [name for name in inspect.signature(cls.__init__).parameters if name != 'self']
 
     assert documented == actual, 'порядок и состав параметров разошлись с кодом'
+
+
+def _assert_hover_args(api):
+    # IDE получает описание конструктора из docstring класса, а не из комментариев
+    # внутри сигнатуры. Проверяем собственный docstring, не унаследованный от базового типа.
+    doc = inspect.cleandoc(api.__doc__ or '')
+    section = re.search(r'^Args:\n((?:^[ \t]+\S.*\n?)*)', doc, re.M)
+    actual = re.findall(r'^    (\w+):[ \t]+\S', section.group(1), re.M) if section else []
+    expected = [name for name in inspect.signature(api).parameters if name != 'self']
+    assert doc, api.__qualname__
+    assert actual == expected, api.__qualname__
+
+
+@pytest.mark.parametrize('name', [
+    name for name in onecdc.__all__
+    if inspect.isclass(api := getattr(onecdc, name)) and api.__module__.startswith('onecdc.')
+])
+def test_exported_classes_document_all_constructor_arguments_for_hover(name):
+    _assert_hover_args(getattr(onecdc, name))
+
+
+def test_documented_full_load_exception_has_constructor_help():
+    _assert_hover_args(FullLoadBusy)
+
+
+@pytest.mark.parametrize('method', [
+    method for cls in (Replicator, FullLoadCron)
+    for name, method in inspect.getmembers(cls, inspect.isfunction)
+    if not name.startswith('_')
+], ids=lambda method: method.__qualname__)
+def test_runner_methods_document_all_arguments_for_hover(method):
+    _assert_hover_args(method)
 
 
 def test_documented_methods_exist_with_the_documented_parameters():
