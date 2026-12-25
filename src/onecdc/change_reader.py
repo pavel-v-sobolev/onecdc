@@ -6,15 +6,40 @@ ChangeReader использует разбор данных из DataReader. Ч�
 записи данных принимает Replicator.
 """
 
+import re
+from urllib.parse import unquote, urlsplit
+from uuid import UUID
+
 import requests
 
-from onecdc.data_reader import MAX_RESPONSE_BYTES, DataReader
-from onecdc.metadata_reader import MetadataReader, resolve_timeout
+from onecdc.data_reader import (MAX_RESPONSE_BYTES, DataObject, DataReader,
+                               EXCHANGE_MESSAGE_NO_FIELD, IS_DELETED_OR_EMPTY_FIELD)
+from onecdc.metadata_reader import ENTITY_TYPES, MetadataReader, resolve_timeout
 from onecdc.common_functions import (canonical_guid, check_queue_guid, format_bytes, parse_odata,
                                      raise_for_status, read_within_limit)
 from onecdc.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+TOMBSTONES_NS = 'http://purl.org/atompub/tombstones/1.0'
+
+
+def _deleted_refs(feed: dict) -> dict[str, set[UUID]]:
+    """Ссылки Atom Tombstones. Не подтверждаем пакет с неизвестным форматом удаления."""
+    refs: dict[str, set[UUID]] = {}
+    for tag, values in feed.items():
+        if tag.split(':')[-1] != 'deleted-entry':
+            continue
+        ns = '@xmlns:' + tag.split(':')[0] if ':' in tag else '@xmlns'
+        for item in values if isinstance(values, list) else [values]:
+            if not isinstance(item, dict) or item.get(ns, feed.get(ns)) != TOMBSTONES_NS:
+                raise ValueError('Invalid Atom deleted-entry namespace or element')
+            path = unquote(urlsplit(item.get('@ref') or '').path)
+            match = re.fullmatch(r"(\w+)\(guid'([0-9a-fA-F-]{36})'\)", path.rsplit('/', 1)[-1])
+            if not match or match[1].partition('_')[0] not in ENTITY_TYPES:
+                raise ValueError('Unsupported deleted-entry ref: expected document or catalog GUID')
+            refs.setdefault(match[1], set()).add(UUID(match[2]))
+    return refs
 
 # Таймаут подтверждения пакета: (connect, read). Намеренно свой, а не общий DEFAULT_REQUEST_TIMEOUT
 # — см. notify_changes_received. Эти значения меньше LEASE_ROLE_TTL, но ограничивают
@@ -42,6 +67,7 @@ class ChangeReader(DataReader):
         # и тогда guid из формы 1С (верхний регистр) не совпал бы с Ref_Key при сравнении.
         self.queue_guid = check_queue_guid(queue_guid)
         self.message_no = 0
+        self.deletions: dict[str, DataObject] = {}
 
     def read_changes(self):
         """Прочитать следующий пакет в память, заменив предыдущие данные без подтверждения 1С."""
@@ -50,6 +76,7 @@ class ChangeReader(DataReader):
             self._raise_no_queue_guid()
         # Сбрасываем накопленные данные предыдущего цикла (важно для run_forever).
         self.clear()
+        self.deletions.clear()
         self.message_no = self.get_last_received_no()+1
         self.exchange_message_no = self.message_no
         self.entries_read = 0
@@ -80,12 +107,43 @@ class ChangeReader(DataReader):
         # (см. Replicator.run_once): пустой не подтверждаем, непустой — обязаны.
         self.entries_read = len(change_entries)
         parsed = self.read_data_entries(change_entries)
+        refs = _deleted_refs(feed or {})
+        if refs:
+            self._read_deletions(refs)
+            count = sum(map(len, refs.values()))
+            self.entries_read += count
+            logger.info('Message %s: %s physical deletions in %s', self.message_no, count,
+                        ', '.join(refs))
         # Одна строка на пакет: что пришло, сколько строк и сколько весил ответ. Раньше лог писался
         # на каждую entry, и один пакет давал сотни одинаковых строк.
         logger.info("Read changes (message %s): %s entries, %s rows, %s%s",
-                    self.message_no, len(change_entries), self.rows_read(),
+                    self.message_no, self.entries_read, self.rows_read(),
                     format_bytes(self.last_response_bytes),
                     ''.join(f'\n    {name}: {n} entries' for name, n in parsed.items()))
+
+    def rows_read(self) -> int:
+        return super().rows_read() + sum(batch.data_length for batch in self.deletions.values())
+
+    def _read_deletions(self, refs: dict[str, set[UUID]]) -> None:
+        # Отдельный merge: DataObject дополняет пропущенные реквизиты до NULL, а в
+        # смешанном пакете у удалённого владельца надо сохранить прежние реквизиты.
+        if any(name not in self.metadata for name in refs):
+            self.metadata.get_metadata()
+        for name, keys in refs.items():
+            meta = self.metadata.get(name)
+            if meta is None or meta.is_table_part or meta.primary_key != {'Ref_Key': 'Guid'}:
+                raise ValueError(f'Unknown deleted-entry metadata or key for {name}')
+            if name in self and not keys.isdisjoint(self[name].data.get('Ref_Key', [])):
+                raise ValueError(f'Conflicting entry and deleted-entry for {name}')
+            self.deletions[name] = DataObject(meta, [
+                {'Ref_Key': key, IS_DELETED_OR_EMPTY_FIELD: True,
+                 EXCHANGE_MESSAGE_NO_FIELD: self.message_no} for key in keys])
+        for part, meta in self.metadata.items():
+            if meta.is_table_part and (owner := self.metadata.owner_of(part)) in refs:
+                if not meta.primary_key or meta.object_key != ['Ref_Key']:
+                    raise ValueError(f'Invalid table part key for {part}')
+                self.deletions[part] = DataObject(meta, [
+                    self._make_empty_table_part_record(part, key) for key in refs[owner]])
 
     def notify_changes_received(self):
         """

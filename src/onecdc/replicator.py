@@ -872,7 +872,7 @@ class Replicator:
         if self._automatic_full_load:
             self._require_full_load_for_new_objects()
         
-        # Подтверждаем по числу прочитанных entry, а не разобранных объектов. Раньше условием
+        # Считаем и entry, и deleted-entry, а не только разобранные объекты. Раньше условием
         # было len(self.changes) > 0, и пакет из одних неподдерживаемых классов (константы,
         # регистры расчёта — их кладёт в очередь в том числе дроссель) не подтверждался: тот же
         # SelectChanges каждые 60 секунд, очередь забита, репликация всего плана стоит, а в логе
@@ -1006,7 +1006,7 @@ class Replicator:
         поступая вложенными в его entry. Отдельная сущность в OData у них есть, но грузить их
         ею незачем и дороже — страница владельца приносит его табличные части целиком.
         """
-        for object_full_name in self.changes:
+        for object_full_name in dict.fromkeys([*self.changes, *self.changes.deletions]):
             metadata_obj = self.metadata.get(object_full_name)
             if metadata_obj is None:
                 self.metadata.get_metadata()
@@ -1035,7 +1035,8 @@ class Replicator:
         # полёте, его страницы могут быть старше наших данных, и no-op пакет обязан оставить
         # след (см. DBWriter.save, always_touch).
         claimed = self._full_load_claim.live_claims()
-        for object_name, data_object in sorted(self.changes.items(),
+        batches = [*self.changes.items(), *self.changes.deletions.items()]
+        for object_name, data_object in sorted(batches,
                                                key=lambda kv: save_order_key(kv[0])):
             log_id = self.onecdc_replicator_log.start(
                 self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES)
