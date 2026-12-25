@@ -111,6 +111,21 @@ def test_bad_ref_never_confirms_mixed_package(cycle):
     assert not sent
 
 
+def test_conflicting_entry_and_deletion_are_not_saved_or_confirmed(cycle):
+    run, rows, sent, _ = cycle
+    run(live(REF), notify=False)
+    before = rows(OWNER)
+    before_parts = rows(PART)
+
+    with pytest.raises(ValueError, match='Conflicting entry and deleted-entry'):
+        run(live(REF) + deleted())
+
+    assert rows(OWNER) == before
+    assert sorted(rows(PART), key=lambda row: row.LineNumber) == sorted(
+        before_parts, key=lambda row: row.LineNumber)
+    assert not sent
+
+
 def test_failed_part_write_never_confirms(cycle, monkeypatch):
     run, _, sent, repl = cycle
     save = repl.writer.save
