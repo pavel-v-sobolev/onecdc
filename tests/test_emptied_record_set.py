@@ -38,7 +38,7 @@ def _read(entries_xml: str):
     metadata = MetadataReader(odata_url="http://fake")
     metadata[REG] = _META
     metadata.is_loaded = True
-    metadata.get_metadata = lambda: None
+    metadata.get_metadata = lambda **kwargs: None
     reader = DataReader(odata_url="http://fake", metadata=metadata)
     reader.exchange_message_no = 1
     feed = xmltodict.parse(f'<feed xmlns="a" xmlns:d="d" xmlns:m="m">{entries_xml}</feed>',

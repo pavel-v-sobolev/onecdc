@@ -115,7 +115,7 @@ def test_is_loaded_is_set_only_after_a_successful_sync(db):
     md = MetadataReader(odata_url="http://fake", engine=db.engine, schema=db.schema)
     md._fetch_and_parse_metadata = lambda: _objects(0, 3)
 
-    def boom(_names):
+    def boom(_names, *, snapshot):
         raise RuntimeError('БД недоступна')
 
     md._sync_objects = boom

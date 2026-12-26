@@ -34,7 +34,7 @@ def _break_metadata(repl):
     """Убирает табличную часть из метаданных — как если бы её _RowType не включили в состав OData."""
     repl.metadata.get_metadata()
     del repl.metadata[VICTIM]
-    repl.metadata.get_metadata = lambda: None      # перечитывание её не вернёт: её там и нет
+    repl.metadata.get_metadata = lambda **kwargs: None  # перечитывание её не вернёт: её там и нет
 
 
 def _data_tables(db):

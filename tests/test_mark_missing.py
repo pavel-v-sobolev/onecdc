@@ -343,6 +343,8 @@ def test_a_disabled_marking_says_so(db, monkeypatch, caplog):
 def test_a_period_run_says_the_check_was_scoped(db, monkeypatch, caplog):
     """Выгрузка за период помечает только свой период, и низкий счёт объясняется именно этим."""
     rep = _first_run(db, monkeypatch)
+    # Date впервые придёт в ограниченном прогоне: нужен реестр для заказа всей истории.
+    rep.metadata._sync_objects(list(rep.metadata))
     _pages(rep, CATALOG, monkeypatch, [[_record(Ref_Key="a", Val="1", Date="2026-05-01")]])
 
     with _measured(caplog):
@@ -350,6 +352,7 @@ def test_a_period_run_says_the_check_was_scoped(db, monkeypatch, caplog):
                       date_from=date(2026, 1, 1), date_to=date(2026, 12, 31))
 
     assert 'within the loaded period' in _marking_lines(caplog)[0], _marking_lines(caplog)
+    assert rep.metadata.list_full_load_required() == [CATALOG]
 
 
 def test_a_period_run_refuses_to_mark_when_the_scope_cannot_be_built(db, monkeypatch, caplog):

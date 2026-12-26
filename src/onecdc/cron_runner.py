@@ -8,7 +8,6 @@ StopSignal. Расписание задаётся выражением croniter 
 """
 
 import threading
-import time
 from datetime import date, datetime, timedelta
 
 from croniter import croniter
@@ -153,20 +152,11 @@ class FullLoadCron:
                 logger.info("Full load of %s has never run: reading the whole object once, "
                             "ignoring the configured period", self.table_name)
                 date_from = date_to = None
-            started = time.monotonic()
             rows_modified = self.replicator.full_load(
                 object_name, batch_size=self.batch_size, date_field=date_field,
-                date_from=date_from, date_to=date_to, skip_if_busy=False)
-            if first_run:
-                # Прогон прочитал объект целиком — это и есть полная выгрузка, и отметить её надо
-                # ровно так же, как её отмечает фоновый поток репликатора. Без этого
-                # was_fully_loaded осталась бы ложной, и каждое следующее срабатывание снова читало
-                # бы всю историю. Обычный прогон за период реестр не трогает: объект целиком он не
-                # читал, и объявлять его выгруженным нельзя — это отменило бы фоновую выгрузку,
-                # которая ещё должна собрать базу.
-                self.replicator.metadata.mark_full_loaded(
-                    object_name, rows_modified=rows_modified,
-                    minutes=round((time.monotonic() - started) / 60, 3))
+                date_from=date_from, date_to=date_to, skip_if_busy=False,
+                reason=f'cron schedule {self.cron!r}' + (' (initial history)' if first_run else ''),
+                record_completion=first_run, _source='cron')
         except FullLoadBusy:
             logger.warning("Full load of %s is already running, skipping this run",
                            self.table_name)

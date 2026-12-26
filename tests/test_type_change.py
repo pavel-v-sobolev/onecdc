@@ -139,7 +139,8 @@ def test_an_unknown_column_type_is_left_alone(db, caplog):
 
     w._retyped_tables.clear()
     with caplog.at_level(logging.WARNING):
-        w._retype_changed_columns(TABLE, OBJ, {'Val': type_mapping['String']}, key=['Obj'])
+        w._retype_changed_columns(TABLE, OBJ, {'Val': type_mapping['String']}, key=['Obj'],
+                                  incoming=frozenset({'Val'}))
 
     assert not [c for c in _columns(db) if c.startswith('Val_Old_')], 'ничего не переименовано'
     assert 'unknown column type' in caplog.text
@@ -155,7 +156,7 @@ def test_the_check_runs_once_per_table(db):
     w._retyped_tables.clear()
     w.save(OBJ, DataObject(_meta("Guid"), [_rec("22222222-2222-2222-2222-222222222222")]))
     w.save(OBJ, DataObject(_meta("Guid"), [_rec("33333333-3333-3333-3333-333333333333")]))
-    assert w._retyped_tables == {TABLE}
+    assert set(w._retyped_tables) == {TABLE}
 
 
 def test_a_long_name_survives_retirement(db, caplog):

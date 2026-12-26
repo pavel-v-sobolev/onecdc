@@ -34,7 +34,7 @@ def _reader(part_in_metadata: bool = True) -> DataReader:
                                         object_key=["Ref_Key"], is_table_part=True)
     metadata.is_loaded = True
     # Поле вне метаданных иначе дёргает их перечитывание, а это сетевой запрос.
-    metadata.get_metadata = lambda: None
+    metadata.get_metadata = lambda **kwargs: None
     reader = DataReader(odata_url="http://fake", metadata=metadata)
     reader.exchange_message_no = 7
     return reader
@@ -95,7 +95,7 @@ def test_a_part_absent_from_metadata_is_still_recognised_by_its_shape():
     """
     reader = _reader(part_in_metadata=False)
     # Так ведёт себя настоящее перечитывание: объект в метаданных появляется.
-    def appear():
+    def appear(**kwargs):
         reader.metadata[PART] = MetadataObject(PART, {"Ref_Key": "Guid", "LineNumber": "Int64"},
                                                {"Ref_Key": "Guid", "LineNumber": "Int64"},
                                                object_key=["Ref_Key"], is_table_part=True)

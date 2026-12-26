@@ -12,6 +12,7 @@ onecdc_replicator_log хранит запись о каждой загрузке
 """
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -384,6 +385,10 @@ def _onecdc_replicator_log_table(metadata: MetaData, schema_name: str | None) ->
         Column("message_no", Integer),
         Column("started_at", DateTime(timezone=True)),
         Column("finished_at", DateTime(timezone=True), nullable=True),
+        Column("full_load_source", String),
+        Column("full_load_reason", String),
+        Column("status", String),
+        Column("error_message", String),
         Column("inserted_row_count", Integer, nullable=True),
         Column("updated_row_count", Integer, nullable=True),
         Column("deleted_row_count", Integer, nullable=True),
@@ -473,19 +478,21 @@ class ReplicatorLog:
                         self.retention_days, REPLICATOR_LOG)
         return removed
 
-    def start(self, exchange: str, obj: str, message_no: int | None, load_type: str) -> int:
+    def start(self, exchange: str, obj: str, message_no: int | None, load_type: str,
+              *, source: str | None = None, reason: str | None = None) -> int:
         """Открыть запись журнала с нулевыми счётчиками и вернуть её идентификатор."""
         self.cleanup_if_due()
         # Счётчики стартуют с нуля — их наращивает write_result (col = col + n) по мере сохранений.
         with self.engine.begin() as conn:
             res = conn.execute(insert(self.table).values(
                 exchange=exchange, object=obj, type=load_type, message_no=message_no,
-                started_at=func.now(),
+                started_at=func.now(), status='running', full_load_source=source,
+                full_load_reason=reason,
                 inserted_row_count=0, updated_row_count=0, deleted_row_count=0, total_time=0))
             return res.inserted_primary_key[0]
 
     def write_result(self, log_id: int, result: mergeResult | None = None,
-                     finish: bool = False) -> None:
+                     finish: bool = False, *, connection=None) -> None:
         """
         Один UPDATE строки лога: прибавляет счётчики merge в БД (col = col + n, если задан result)
         и/или проставляет finished_at (при finish=True).
@@ -505,7 +512,19 @@ class ReplicatorLog:
             }
         if finish:
             values['finished_at'] = func.now()
+            values['status'] = 'completed'
         if not values:
             return
-        with self.engine.begin() as conn:
-            conn.execute(update(t).where(t.c.id == log_id).values(**values))
+        with (self.engine.begin() if connection is None else nullcontext(connection)) as conn:
+            if conn.execute(update(t).where(t.c.id == log_id).values(**values)).rowcount != 1:
+                raise RuntimeError(f'Missing replication log entry {log_id}')
+
+    def failed(self, log_id: int, exc: Exception, *, stopped: bool = False) -> None:
+        # Не сохраняем тело ответа, параметры SQL или URL из текста исключения.
+        t = self.table
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(update(t).where(t.c.id == log_id, t.c.status == 'running').values(
+                    status='stopped' if stopped else 'failed', error_message=type(exc).__name__))
+        except Exception:
+            logger.error('Cannot record failure of replication log entry %s', log_id)

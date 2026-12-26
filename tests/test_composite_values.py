@@ -18,7 +18,9 @@
 import logging
 import uuid
 
-from onecdc.data_reader import DataReader
+import pytest
+
+from onecdc.data_reader import DataReader, SourceTypeError
 from onecdc.metadata_reader import COMPOSITE_GUID_SUFFIX, MetadataObject, MetadataReader
 
 OBJ = "Catalog_Товары_ДополнительныеРеквизиты"
@@ -81,9 +83,7 @@ def test_two_primitives_do_not_share_a_key():
     assert _fields("A", "Edm.String")["Значение"] != _fields("B", "Edm.String")["Значение"]
 
 
-def test_unconvertible_value_becomes_null_instead_of_breaking_the_batch():
-    # Поле объявлено ссылкой, парного _Type нет, значение не guid — молча ронять загрузку объекта
-    # нельзя: пишем NULL, а в логе остаётся объект, поле и значение.
+def test_unconvertible_value_cannot_clear_an_existing_value():
     metadata = MetadataReader(odata_url="http://fake")
     metadata[OBJ] = MetadataObject(OBJ, {"Ref_Key": "Guid", "Значение": "Guid"},
                                    {"Ref_Key": "Guid"})
@@ -91,8 +91,8 @@ def test_unconvertible_value_becomes_null_instead_of_breaking_the_batch():
     reader = DataReader(odata_url="http://fake", metadata=metadata)
     reader.exchange_message_no = 1
 
-    fields = reader._get_record_fields({"d:Ref_Key": REF, "d:Значение": "не guid"}, OBJ)
-    assert fields["Значение"] is None
+    with pytest.raises(SourceTypeError, match='cannot convert value to Guid'):
+        reader._get_record_fields({"d:Ref_Key": REF, "d:Значение": "не guid"}, OBJ)
 
 
 def test_the_recorder_is_not_treated_as_a_composite_value():

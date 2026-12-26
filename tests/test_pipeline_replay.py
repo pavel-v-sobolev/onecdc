@@ -87,18 +87,21 @@ def test_run_forever_replay(fake_server, db):
 
 
 @pytest.mark.parametrize("fake_server", CONFIGS, ids=[p.name for p in CONFIGS], indirect=True)
-def test_automatic_full_load_flags_new_objects(fake_server, db):
+def test_automatic_full_load_flags_new_objects(fake_server, db, caplog):
     """По умолчанию объект, впервые встреченный в пакете, встаёт в очередь на полную выгрузку."""
     odata_url, fake = fake_server
     repl = _make_replicator(odata_url, fake.queue_guid, db)
 
-    repl.run_once()
+    with caplog.at_level('INFO', logger='onecdc.replicator'):
+        repl.run_once()
 
     assert _full_load_required(repl)
+    assert any(r.levelname == 'INFO' and 'queued: object from SelectChanges package' in r.message
+               for r in caplog.records)
 
 
 @pytest.mark.parametrize("fake_server", CONFIGS, ids=[p.name for p in CONFIGS], indirect=True)
-def test_automatic_full_load_off_orders_nothing(fake_server, db):
+def test_automatic_full_load_off_orders_nothing(fake_server, db, caplog):
     """automatic_full_load=False — изменения читаются и сохраняются, но выгрузку никто не заказывает."""
     odata_url, fake = fake_server
     repl = _make_replicator(odata_url, fake.queue_guid, db, automatic_full_load=False)
@@ -107,3 +110,6 @@ def test_automatic_full_load_off_orders_nothing(fake_server, db):
 
     assert _row_count(db) >= 1, 'изменения сохраняются как обычно'
     assert _full_load_required(repl) == []
+    assert any(r.levelname == 'WARNING' and
+               'not queued (automatic_full_load=False): object from SelectChanges package' in r.message
+               for r in caplog.records)

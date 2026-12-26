@@ -46,13 +46,15 @@ def _replicator(db, calls, rows_modified=0, fully_loaded=True):
     return rep
 
 
-def test_resolves_table_name_to_1c_name(db):
+def test_resolves_table_name_to_1c_name(db, caplog):
     # Настраивают расписание по тому, что видно в БД, — латиницей; в 1С уходит имя 1С.
     calls = []
     cron = FullLoadCron(_replicator(db, calls), TABLE, cron="0 3 * * *")
-    cron.run_once()
+    with caplog.at_level('INFO', logger='onecdc.replicator'):
+        cron.run_once()
     assert calls[0]["object_name"] == OBJECT_1C
     assert calls[0]["date_field"] is None
+    assert f"Full load of {OBJECT_1C} started: source=cron, reason=cron schedule '0 3 * * *'" in caplog.text
 
 
 def test_accepts_1c_names_as_is(db):
@@ -129,8 +131,8 @@ def test_first_run_reads_everything_ignoring_the_period(db):
 
 
 def test_first_run_is_recorded_so_it_happens_once(db):
-    # full_load реестр не трогает — отметку ставит фоновый поток. Расписание, собравшее базу само,
-    # обязано отметиться, иначе читало бы всю историю на каждом срабатывании.
+    # Расписание, собравшее базу само, просит full_load отметить завершение, иначе читало бы
+    # всю историю на каждом срабатывании.
     calls = []
     rep = _replicator(db, calls, fully_loaded=False)
     marked = []

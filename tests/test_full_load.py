@@ -11,15 +11,16 @@ from datetime import date, datetime, timedelta
 
 import pytest
 import requests
-from sqlalchemy import select
+from sqlalchemy import select, update
 from dbmerge import mergeResult
 
-from onecdc import DataObject
+from onecdc import DataObject, FullLoadCron
 from onecdc.data_reader import DataReader
 from onecdc.metadata_reader import MetadataObject, MetadataReader
 from onecdc.common_functions import ResponseTooLargeError
 from onecdc.replicator import (FULL_LOAD_EMPTY_WINDOWS_TO_STOP,
-                              FULL_LOAD_PARTITION_MAX_PAGES, Replicator)
+                              FULL_LOAD_PARTITION_MAX_PAGES, FullLoadBusy, Replicator)
+from onecdc.stop_signal import StopSignal
 from conftest import FakeResponseMixin, TEST_QUEUE_GUID
 
 # Нулевой результат merge — writer.save в тестах замокан, но full_load агрегирует его результат.
@@ -327,8 +328,7 @@ class _RecordingExecutor:
 def _flag_row(rep, name):
     t = rep.metadata.objects_table
     with rep.engine.connect() as c:
-        return c.execute(select(t.c.full_load_is_required, t.c.last_full_load_dt)
-                         .where(t.c.object_name == name)).first()
+        return c.execute(select(t).where(t.c.object_full_name == name)).one()
 
 
 def test_dispatch_runs_full_load_and_marks_loaded(db):
@@ -344,7 +344,236 @@ def test_dispatch_runs_full_load_and_marks_loaded(db):
     row = _flag_row(rep, "Catalog_X")
     assert row.full_load_is_required in (False, 0)       # mark_full_loaded снял требование
     assert row.last_full_load_dt is not None             # и проставил дату
-    assert rep._full_load_claim.claim("Catalog_X")        # захват снят — объект снова свободен
+    assert row.full_load_requested_at is None
+    with rep._full_load_claim.hold("Catalog_X") as claimed:
+        assert claimed                                  # захват снят — объект снова свободен
+
+
+def test_manual_flag_without_timestamp_is_processed(db, caplog):
+    caplog.set_level('INFO', logger='onecdc.replicator')
+    with _replicator(db) as rep:
+        name = 'Catalog_X'
+        rep.metadata._sync_objects([name])
+        table = rep.metadata.objects_table
+        with db.engine.begin() as conn:
+            conn.execute(update(table).where(table.c.object_full_name == name)
+                         .values(full_load_is_required=True))
+        assert _flag_row(rep, name).full_load_requested_at is None
+
+        loaded = []
+        rep._load_object = lambda name, **kw: loaded.append(name) or 0
+        rep._dispatch_full_loads(_SyncExecutor())
+
+        assert loaded == [name]
+        row = _flag_row(rep, name)
+        assert not row.full_load_is_required and row.last_full_load_dt is not None
+        assert 'started: source=queue, reason=pending request; reason not specified' in caplog.text
+        assert row.last_full_load_reason == 'pending request; reason not specified'
+
+
+@pytest.mark.parametrize('scheduled', [False, True], ids=['background', 'initial-cron'])
+@pytest.mark.parametrize('automatic', [False, True], ids=['disabled', 'enabled'])
+def test_new_field_during_full_load(db, monkeypatch, caplog, scheduled, automatic):
+    caplog.set_level('INFO', logger='onecdc.replicator')
+    with _replicator(db) as rep:
+        rep._automatic_full_load = automatic
+        name = 'Catalog_X'
+        old = rep.metadata[name]
+        key = {'Ref_Key': 'Guid'}
+        new = MetadataObject(name, dict(key, Date='DateTime', Extra='String'), key)
+        rep.metadata[name] = new
+        rep.metadata._sync_objects([name])
+        row_data = dict(Ref_Key=uuid.UUID(int=1), is_deleted_or_empty=False,
+                        exchange_message_no=0)
+        rep.writer.save(name, DataObject(old, [row_data.copy()]))
+        # Первая запись всей истории покрывает поле без второго прогона.
+        rep.metadata.require_full_load(name)
+        original_order = _flag_row(rep, name).full_load_requested_at
+        assert original_order is not None
+        reads = []
+
+        def read_page(self, object_name, **kwargs):
+            with _replicator(db) as other:
+                other.metadata.objects_table = rep.metadata.objects_table
+                with pytest.raises(FullLoadBusy):
+                    other.full_load(object_name, skip_if_busy=False)
+            reads.append(object_name)
+            self.clear()
+            self[object_name] = DataObject(new, [dict(row_data, Extra='new')])
+            return 1
+
+        monkeypatch.setattr(DataReader, 'read_object', read_page)
+        if scheduled:
+            FullLoadCron(rep, name, cron='0 3 * * *', date_field='Date',
+                         date_from=timedelta(days=3)).run_once()
+        else:
+            rep._dispatch_full_loads(_SyncExecutor())
+
+        assert reads == [name]
+        row = _flag_row(rep, name)
+        assert row.last_full_load_dt is not None
+        assert not row.full_load_is_required and row.full_load_requested_at is None
+        assert 'covers new columns in Catalog_X: Extra' in caplog.text
+        rep._dispatch_full_loads(_SyncExecutor())
+        assert reads == [name]
+
+
+@pytest.mark.parametrize('bounds', [dict(date_from=date(2026, 1, 1)), dict(date_to=date(2026, 2, 1)),
+                                    dict(date_from=date(2026, 1, 1), date_to=date(2026, 2, 1)), {}])
+def test_new_column_in_partial_or_later_page(db, monkeypatch, bounds):
+    with _replicator(db) as rep:
+        name = 'Catalog_X'
+        key = {'Ref_Key': 'Guid'}
+        old = rep.metadata[name]
+        meta = MetadataObject(name, dict(key, Date='DateTime', Extra='String'), key)
+        rep.metadata[name] = meta
+        rep.metadata._sync_objects([name])
+        row = dict(Ref_Key=uuid.UUID(int=1), is_deleted_or_empty=False, exchange_message_no=0)
+        rep.writer.save(name, DataObject(old, [row.copy()]))
+
+        def read(self, object_name, skip, **kwargs):
+            self.clear()
+            if skip >= (1 if bounds else 2):
+                return 0
+            values = dict(row, Ref_Key=uuid.UUID(int=skip + 1))
+            if bounds or skip:
+                values['Extra'] = 'new'
+            self[name] = DataObject(meta, [values])
+            return 1
+
+        monkeypatch.setattr(DataReader, 'read_object', read)
+        rep.full_load(name, batch_size=1, date_field='Date', mark_missing=False,
+                      record_completion=not bounds, **bounds)
+        result = _flag_row(rep, name)
+        assert result.full_load_is_required
+        assert 'Extra' in result.full_load_request_reason
+        assert ('date-limited' in result.full_load_request_reason) == bool(bounds)
+
+
+def test_queue_reason_visible_at_start_after_upgrade(db, monkeypatch, caplog):
+    from sqlalchemy import text
+    name = 'Catalog_X'
+    with _replicator(db) as first:
+        first.metadata._sync_objects([name])
+        first.metadata.require_full_load(name, reason='new column Вес')
+        with db.engine.begin() as conn:
+            conn.execute(text(f'ALTER TABLE "{db.schema}".onecdc_replicator_log '
+                              'DROP COLUMN full_load_reason, DROP COLUMN full_load_source'))
+    with _replicator(db) as rep:
+        rep.metadata._sync_objects([name])
+        caplog.set_level('INFO', logger='onecdc.replicator')
+        log = rep.onecdc_replicator_log.table
+        observed = []
+
+        def read(*args, **kwargs):
+            assert 'started: source=queue, reason=new column Вес' in caplog.text
+            with db.engine.connect() as conn:
+                row = conn.execute(select(log)).one()
+            observed.append((row.full_load_source, row.full_load_reason, row.status))
+            rep.metadata.require_full_load(name, reason='second request')
+            return 0
+
+        monkeypatch.setattr(DataReader, 'read_object', read)
+        rep._run_full_load(name)
+        assert observed == [('queue', 'new column Вес', 'running')]
+        row = _flag_row(rep, name)
+        assert row.last_full_load_reason == 'new column Вес'
+        assert row.full_load_request_reason == 'second request'
+        with db.engine.connect() as conn:
+            assert conn.scalar(select(log.c.status)) == 'completed'
+
+
+@pytest.mark.parametrize('outcome', ['success', 'failure', 'new_order'])
+def test_direct_full_load_first_page_recovery(db, monkeypatch, outcome):
+    name = 'Catalog_X'
+    with _replicator(db) as rep:
+        key = {'Ref_Key': 'Guid'}
+        old = rep.metadata[name]
+        meta = MetadataObject(name, dict(key, Date='DateTime', Extra='String'), key)
+        rep.metadata[name] = meta
+        rep.metadata._sync_objects([name])
+        row = dict(Ref_Key=uuid.UUID(int=1), is_deleted_or_empty=False, exchange_message_no=0)
+        rep.writer.save(name, DataObject(old, [row.copy()]))
+
+        def read(self, object_name, skip, **kwargs):
+            self.clear()
+            if not skip:
+                self[name] = DataObject(meta, [dict(row, Extra='new')])
+                return 1
+            assert _flag_row(rep, name).full_load_is_required
+            if outcome == 'failure':
+                raise RuntimeError('page two')
+            if outcome == 'new_order':
+                rep.metadata.require_full_load(name, reason='independent order')
+            return 0
+
+        monkeypatch.setattr(DataReader, 'read_object', read)
+        if outcome == 'failure':
+            with pytest.raises(RuntimeError, match='page two'):
+                rep.full_load(name, batch_size=1, mark_missing=False)
+        else:
+            rep.full_load(name, batch_size=1, mark_missing=False)
+        state = _flag_row(rep, name)
+        assert state.last_full_load_dt is None
+        assert state.full_load_is_required == (outcome != 'success')
+        if outcome == 'new_order':
+            assert 'independent order' in state.full_load_request_reason
+
+
+def test_completion_rolls_back_when_log_cannot_finish(db, monkeypatch, caplog):
+    with _replicator(db) as rep:
+        name = 'Catalog_X'
+        rep.metadata._sync_objects([name])
+        rep.metadata.require_full_load(name, reason='old order')
+        caplog.set_level('INFO')
+        monkeypatch.setattr(rep, '_load_object', lambda *args, **kw: 7)
+
+        def fail(*args, **kw):
+            raise RuntimeError('secret error detail')
+
+        log = rep.onecdc_replicator_log
+        monkeypatch.setattr(log, 'write_result', fail)
+        with pytest.raises(RuntimeError, match='secret error detail'):
+            rep.full_load(name, record_completion=True, reason='manual reconciliation')
+        row = _flag_row(rep, name)
+        assert row.last_full_load_dt is None and row.full_load_request_reason == 'old order'
+        assert 'started: source=direct, reason=manual reconciliation' in caplog.text
+        assert 'Full load of Catalog_X finished' not in caplog.text
+        with db.engine.connect() as conn:
+            event = conn.execute(select(log.table)).one()
+        assert event.status == 'failed' and event.error_message == 'RuntimeError'
+        assert event.finished_at is None
+
+
+def test_stale_queue_job_does_not_log_start(db, monkeypatch, caplog):
+    with _replicator(db) as rep:
+        rep.metadata._sync_objects(['Catalog_X'])
+        caplog.set_level('INFO')
+        monkeypatch.setattr(rep, '_load_object', lambda *a, **kw: pytest.fail('stale job'))
+        rep._run_full_load('Catalog_X')
+        assert 'Full load of Catalog_X started' not in caplog.text
+        with db.engine.connect() as conn:
+            assert not conn.execute(select(rep.onecdc_replicator_log.table)).first()
+
+
+@pytest.mark.parametrize('stop', [False, True], ids=['failure', 'stop'])
+def test_interrupted_full_load_keeps_request_and_does_not_record_completion(db, monkeypatch, stop):
+    with _replicator(db) as rep:
+        name = 'Catalog_X'
+        rep.metadata._sync_objects([name])
+        rep.metadata.require_full_load(name)
+        previous = _flag_row(rep, name)
+        rep._stop_signal = StopSignal()
+
+        def interrupted(*args, **kwargs):
+            if stop:
+                rep.request_stop()
+                return 0
+            raise RuntimeError('1С недоступна')
+
+        monkeypatch.setattr(rep, '_load_object', interrupted)
+        rep._run_full_load(name)
+        assert _flag_row(rep, name) == previous
 
 
 def test_a_claimed_object_is_declined_by_the_worker_not_by_dispatch(db, monkeypatch):

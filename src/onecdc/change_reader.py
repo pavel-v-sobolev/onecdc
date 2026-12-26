@@ -116,8 +116,8 @@ class ChangeReader(DataReader):
         # их числу он неотличим от пустого пакета. А трактовки у этих двух случаев противоположные
         # (см. Replicator.run_once): пустой не подтверждаем, непустой — обязаны.
         self.entries_read = len(change_entries)
-        parsed = self.read_data_entries(change_entries)
         refs = _deleted_refs(feed or {})
+        parsed = self.read_data_entries(change_entries, required_metadata=refs)
         if refs:
             self._read_deletions(refs)
             count = sum(map(len, refs.values()))
@@ -138,10 +138,9 @@ class ChangeReader(DataReader):
     def _read_deletions(self, refs: dict[str, set[UUID]]) -> None:
         # Отдельный merge: DataObject дополняет пропущенные реквизиты до NULL, а в
         # смешанном пакете у удалённого владельца надо сохранить прежние реквизиты.
-        if any(name not in self.metadata for name in refs):
-            self.metadata.get_metadata()
+        snapshot = self._response_metadata
         for name, keys in refs.items():
-            meta = self.metadata.get(name)
+            meta = snapshot.get(name)
             if meta is None or meta.is_table_part or meta.primary_key != {'Ref_Key': 'Guid'}:
                 raise ValueError(f'Unknown deleted-entry metadata or key for {name}')
             if name in self and not keys.isdisjoint(self[name].data.get('Ref_Key', [])):

@@ -18,7 +18,7 @@ from urllib.parse import quote
 import uuid
 
 from onecdc.metadata_reader import (COMPOSITE_GUID_SUFFIX, ENTITY_TYPES, REGISTER_TYPES,
-                                    SUPPORTED_TYPES, MetadataReader, resolve_timeout)
+                                    SUPPORTED_TYPES, MetadataReader, resolve_timeout, type_mapping)
 from onecdc.common_functions import (format_bytes, odata_auth_header,
                                      odata_datetime_value, read_within_limit,
                                      parse_object_full_name, parse_odata, raise_for_status)
@@ -190,9 +190,8 @@ def _scalar_property_value(value: Any) -> tuple[bool, str | None]:
 
     У функции нет метаданных, поэтому перед её вызовом известные табличные части отбираются
     через _is_known_table_part. Иначе пустая часть вида <d:Товары/> тоже стала бы скаляром.
-    Словари без '#text', в том числе m:null/xsi:nil без текстового содержимого, скалярами
-    здесь не распознаются. Это не подтверждает, что они являются табличными частями:
-    дальнейший отбор выполняет _get_record_table_parts.
+    Явные m:null/xsi:nil распознаются как NULL. Остальные словари без '#text'
+    обрабатывает _get_record_table_parts.
     """
     if isinstance(value, str):
         return True, value
@@ -201,6 +200,8 @@ def _scalar_property_value(value: Any) -> tuple[bool, str | None]:
     if isinstance(value, dict):
         if str(value.get('@m:type', '')).startswith('Collection('):
             return False, None
+        if value.get('@m:null') == 'true' or value.get('@xsi:nil') == 'true':
+            return True, None
         if '#text' in value:
             return True, value['#text']
     return False, None
@@ -241,6 +242,18 @@ def _composite_reference_fields(raw: dict, metadata_obj) -> set:
     return references
 
 
+class SourceTypeError(ValueError):
+    """Данные не согласуются с типом поля; пакет нельзя записать или подтвердить."""
+
+
+class _ExplicitTypeMismatch(SourceTypeError):
+    """Прямое противоречие между скалярным m:type и $metadata."""
+
+
+class _UnknownMetadata(Exception):
+    """Повторить разбор после штатного обновления для неизвестного объекта или поля."""
+
+
 class DataReader(UserDict):
     """
     Читать страницы OData и хранить разобранные объекты по их полным именам.
@@ -264,6 +277,9 @@ class DataReader(UserDict):
         super().__init__()
         self.odata_url = odata_url
         self.metadata = metadata
+        self._metadata_snapshot = None
+        self._response_metadata = None
+        self._can_refresh_metadata = False
         # Пара (пользователь, пароль) уходит в requests не кортежем, а своим заголовком:
         # его Basic кодируется в latin-1 и падает на кириллице (см. odata_auth_header).
         self.odata_auth = odata_auth_header(odata_auth)
@@ -407,7 +423,7 @@ class DataReader(UserDict):
         NULL, а полная выгрузка заменяла его нулём. Повторная выгрузка поэтому показывала изменения
         даже при неизменных данных 1С.
         """
-        metadata_obj = self.metadata.get(object_name)
+        metadata_obj = self._object_metadata.get(object_name)
         if metadata_obj is None:
             return
         for field, type_name in metadata_obj.items():
@@ -449,18 +465,54 @@ class DataReader(UserDict):
         if not entries:
             return None
         properties = (entries[0].get('content') or {}).get('m:properties') or {}
-        value = properties.get('d:' + date_field)
-        if not isinstance(value, str):
+        scalar, value = _scalar_property_value(properties.get('d:' + date_field))
+        if not scalar or value is None:
             logger.warning('No %s in the first row of %s — period partitioning is off',
                            date_field, object_name)
             return None
-        return self._convert_value(value, 'DateTime', context=f'{object_name}.{date_field}')
+        return self._convert_value(value, 'DateTime', context=f'{object_name}.{date_field}', strict=True)
 
     def rows_read(self) -> int:
         """Вернуть число разобранных строк, включая вложенные табличные части и наборы записей."""
         return sum(data_object.data_length for data_object in self.values())
 
-    def read_data_entries(self, object_entries: list) -> Counter:
+    @property
+    def _object_metadata(self):
+        return self.metadata.data if self._metadata_snapshot is None else self._metadata_snapshot
+
+    def _refresh_unknown_metadata(self):
+        if self._can_refresh_metadata:
+            raise _UnknownMetadata
+        if self._metadata_snapshot is None:
+            self.metadata.get_metadata()
+
+    def read_data_entries(self, object_entries: list, *, required_metadata=()) -> Counter:
+        """Разобрать ответ по одному снимку. При необходимости перечитать его из памяти."""
+        try:
+            for attempt in range(2):
+                self.clear()
+                self._metadata_snapshot = snapshot = self.metadata.data
+                self._can_refresh_metadata = attempt == 0
+                try:
+                    if any(name not in snapshot for name in required_metadata):
+                        self._refresh_unknown_metadata()
+                    parsed = self._parse_data_entries(object_entries)
+                except (_ExplicitTypeMismatch, _UnknownMetadata):
+                    if attempt:
+                        raise
+                    self.metadata.get_metadata(if_snapshot=snapshot)
+                else:
+                    self._response_metadata = snapshot
+                    return parsed
+        except Exception:
+            self.clear()
+            self._response_metadata = None
+            raise
+        finally:
+            self._metadata_snapshot = None
+            self._can_refresh_metadata = False
+
+    def _parse_data_entries(self, object_entries: list) -> Counter:
         """
         Разбирает entry ответа 1С в объекты reader. Возвращает счётчик entry по объектам —
         вызывающий логирует итог одной строкой: entry в ответе бывают тысячами, и лог на каждую
@@ -480,6 +532,7 @@ class DataReader(UserDict):
         # {объект: причина} — что не удалось разобрать в этом пакете. Решение о судьбе пакета
         # принимает вызывающий: читателю неоткуда знать, временная это беда или навсегда.
         self.failed_objects: dict[str, str] = {}
+        type_error = None
         for object_entry in object_entries:
 
             object_full_name = (object_entry.get('category') or {}).get('@term')
@@ -491,10 +544,9 @@ class DataReader(UserDict):
                 unsupported[object_full_name] += 1
                 continue
 
-            if object_name and self.metadata.get(object_name) is None:
-                self.metadata.get_metadata()
-                if self.metadata.get(object_name) is None:
-                    logger.warning(f'Metadata not found for {object_name}')
+            if object_name and object_name not in self._object_metadata:
+                self._refresh_unknown_metadata()
+                logger.warning('Metadata not found for %s', object_name)
 
             properties = (object_entry.get('content') or {}).get('m:properties') or {}
 
@@ -513,9 +565,18 @@ class DataReader(UserDict):
 
                 if object_type in ENTITY_TYPES:
                     self._get_entity_records(object_name, properties)
+            except (_ExplicitTypeMismatch, _UnknownMetadata):
+                raise
+            except SourceTypeError as error:
+                # Поздняя строка может дать явный m:type и разрешить раннюю ошибку конвертации.
+                if type_error is None:
+                    type_error = error
             except Exception as error:
                 self.failed_objects[object_name] = f'{type(error).__name__}: {error}'
                 logger.exception('Failed to parse %s from the changes package', object_name)
+
+        if type_error is not None:
+            raise type_error
 
         if unsupported:
             logger.error(
@@ -534,15 +595,17 @@ class DataReader(UserDict):
             if object_name in self.keys():
                 self[object_name].add_records(new_records)
             else:
-                metadata_obj = self.metadata.get(object_name)
+                metadata_obj = self._object_metadata.get(object_name)
                 self[object_name] = DataObject(metadata_obj=metadata_obj, records=new_records)
 
     @staticmethod
-    def _convert_value(value: Any, type_name: str, context: str = '') -> Any:
+    def _convert_value(value: Any, type_name: str, context: str = '', *, strict: bool = False) -> Any:
         # Конвертируем значение в нужный тип данных на основе метаданных.
         if value is None:
             return None
         if not isinstance(value, str):
+            if strict:
+                raise SourceTypeError(f'{context}: expected a scalar of type {type_name}')
             # Само значение — в DEBUG: в логе оно бизнес-данные, а для разбора нужно не всегда.
             logger.warning('Expected a string for conversion of %s to %s, got %s',
                            context or 'field', type_name, type(value).__name__)
@@ -550,7 +613,10 @@ class DataReader(UserDict):
             return value
         try:
             if type_name == 'Boolean':
-                return value.lower() == 'true'
+                normalized = value.lower()
+                if strict and normalized not in ('true', 'false', '1', '0'):
+                    raise ValueError('Invalid Boolean')
+                return normalized == 'true' or (strict and normalized == '1')
             if type_name in ('Int64', 'Int32', 'Int16'):
                 return int(value)
             if type_name == 'Double':
@@ -571,6 +637,8 @@ class DataReader(UserDict):
                 else:
                     return uuid.UUID(value)
         except (ValueError, TypeError, InvalidOperation) as e:
+            if strict:
+                raise SourceTypeError(f'{context}: cannot convert value to {type_name}') from None
             # Раньше здесь возвращалось исходное значение — и падала вся пачка на вставке
             # (одно '6.4' в uuid-колонке останавливало загрузку объекта навсегда). Пишем NULL:
             # объект грузится, а строка с проблемой видна и в логе, и в БД.
@@ -610,17 +678,33 @@ class DataReader(UserDict):
         """
         if not object_name:
             return False
-        part = self.metadata.get(f'{object_name}_{field_name}')
+        part = self._object_metadata.get(f'{object_name}_{field_name}')
         return part is not None and part.is_table_part
 
+    @staticmethod
+    def _check_explicit_type(metadata_obj, field_name, source, value):
+        if value is None or not isinstance(source, dict) or field_name == 'Recorder':
+            return
+        if (field_name.endswith('_Type')
+                or field_name + COMPOSITE_GUID_SUFFIX in metadata_obj):
+            return
+        wire_type = source.get('@m:type', '')
+        if not wire_type.startswith(EDM_TYPE_PREFIX):
+            return
+        wire_type = wire_type.removeprefix(EDM_TYPE_PREFIX)
+        expected = metadata_obj.get(field_name)
+        if expected is not None and wire_type in type_mapping and wire_type != expected:
+            raise _ExplicitTypeMismatch(
+                f'{metadata_obj.name}.{field_name}: m:type Edm.{wire_type} conflicts with $metadata Edm.{expected}')
+
     def _get_record_fields(self, properties: dict, object_name: str | None = None) -> dict:
-        if object_name not in self.metadata.keys():
-            self.metadata.get_metadata()
-            if object_name not in self.metadata.keys():
+        if object_name not in self._object_metadata:
+            self._refresh_unknown_metadata()
+            if object_name not in self._object_metadata:
                 logger.error(f'Metadata not found for {object_name}')
                 raise ValueError(f'Metadata not found for {object_name}')            
         
-        metadata_obj = self.metadata[object_name]
+        metadata_obj = self._object_metadata[object_name]
 
         # Сырые значения собираем до конвертации: у составного поля тип значения виден только
         # из парного <поле>_Type, а решать надо ДО приведения к Guid — иначе число уже потеряно.
@@ -634,6 +718,7 @@ class DataReader(UserDict):
             is_scalar, value = _scalar_property_value(v)
             if not is_scalar:
                 continue
+            self._check_explicit_type(metadata_obj, field_name, v, value)
             # У поля _Type в значении полное имя типа ("StandardODATA.Catalog_Контрагенты");
             # префикс убираем, остаётся имя объекта 1С либо примитив вида Edm.Double.
             if field_name.endswith('_Type') and value is not None:
@@ -649,9 +734,9 @@ class DataReader(UserDict):
                 # на объект, иначе поле, которого в $metadata нет (например, отброшенный
                 # по неизвестному типу реквизит), даёт по запросу метаданных на каждую запись.
                 if object_name not in self._metadata_refreshed_for:
+                    self._refresh_unknown_metadata()
                     self._metadata_refreshed_for.add(object_name)
-                    self.metadata.get_metadata()
-                    metadata_obj = self.metadata[object_name]
+                    metadata_obj = self._object_metadata[object_name]
                 if (field_name not in metadata_obj.keys()
                         and (object_name, field_name) not in self._warned_unknown_fields):
                     self._warned_unknown_fields.add((object_name, field_name))
@@ -674,7 +759,7 @@ class DataReader(UserDict):
                     value, 'Guid', context=f'{object_name}.{field_name}')
 
             converted = self._convert_value(value, type_name,
-                                            context=f'{object_name}.{field_name}')
+                                            context=f'{object_name}.{field_name}', strict=True)
 
             if converted is None and field_name in metadata_obj.primary_key:
                 # Поля первичного ключа в целевой таблице NOT NULL, а пустую ссылку 1С
@@ -737,12 +822,15 @@ class DataReader(UserDict):
         $metadata он объявлен и в _RowType) — поэтому значения берём отсюда и проставляем в
         каждую строку набора, как Ref_Key владельца в строки табличной части.
         """
-        metadata_obj = self.metadata[object_name]
+        metadata_obj = self._object_metadata[object_name]
         fields = {}
         for field in RECORDER_FIELDS:
-            value = properties.get('d:' + field)
-            if isinstance(value, str):
-                fields[field] = self._convert_value(value, metadata_obj.get(field) or 'Guid')
+            source = properties.get('d:' + field)
+            scalar, value = _scalar_property_value(source)
+            if scalar and value is not None:
+                self._check_explicit_type(metadata_obj, field, source, value)
+                fields[field] = self._convert_value(value, metadata_obj.get(field) or 'Guid',
+                                                    context=f'{object_name}.{field}', strict=True)
 
         recorder_type = properties.get('d:' + RECORDER_TYPE_FIELD)
         if isinstance(recorder_type, str):
@@ -759,7 +847,7 @@ class DataReader(UserDict):
         Возвращает None, если полей регистратора в entry нет — тогда непонятно, чей набор
         удалять, и фиктивную запись создавать нельзя (ключ остался бы пустым).
         """
-        metadata_obj = self.metadata[object_name]
+        metadata_obj = self._object_metadata[object_name]
         record = {field: self._default_key_value(type_name)
                   for field, type_name in metadata_obj.primary_key.items()}
         self._first_line_number(record, metadata_obj.primary_key)
@@ -816,7 +904,7 @@ class DataReader(UserDict):
         _first_line_number), а Ref_Key — реальным значением владельца, чтобы scoped-удаление по
         Ref_Key убрало старые строки.
         """
-        primary_key = self.metadata[table_part_name].primary_key
+        primary_key = self._object_metadata[table_part_name].primary_key
         record = {field: self._default_key_value(type_name)
                   for field, type_name in primary_key.items()}
         self._first_line_number(record, primary_key)
@@ -932,7 +1020,7 @@ class DataReader(UserDict):
                     row['Ref_Key'] = ref_key
                     row[IS_DELETED_OR_EMPTY_FIELD] = parent_deleted
                     self._add_records(table_part_name, [row])
-            elif ref_key is not None and table_part_name in self.metadata.keys():
+            elif ref_key is not None and table_part_name in self._object_metadata:
                 # Табличная часть пришла без строк — добавляем фиктивную запись, чтобы
                 # scoped-удаление по Ref_Key убрало ранее сохранённые строки.
                 self._add_records(table_part_name,

@@ -11,10 +11,12 @@ import requests
 import threading
 from typing import Any
 from collections import UserDict
+from contextlib import nullcontext
+from datetime import datetime
 
 import xmltodict
 from sqlalchemy import (String, Uuid, BigInteger, Integer, SmallInteger, Numeric, Boolean, DateTime,
-                        Float, JSON, Engine, func, select, update)
+                        Float, JSON, Engine, case, func, select, update)
 from sqlalchemy.dialects.postgresql import JSONB
 from dbmerge import dbmerge
 
@@ -246,6 +248,7 @@ class MetadataReader(UserDict):
         # get_metadata может вызываться лениво из фоновых потоков full_load (новый объект/поле)
         # параллельно с основным циклом — сериализуем перестроение словаря.
         self._lock = threading.Lock()
+        self.on_types_changed = None
         # Об исчезнувших объектах предупреждаем один раз на объект, а не на каждое перечитывание
         # метаданных (см. _warn_about_absent).
         self._absent_reported: set[str] = set()
@@ -399,7 +402,7 @@ class MetadataReader(UserDict):
             return ['Ref_Key']
         return None
 
-    def get_metadata(self):
+    def get_metadata(self, *, if_snapshot=None):
         """
         Запрашиваем метаданные всех доступных объектов из odata и (если задан engine) синхронизируем
         реестр onecdc_metadata_objects с актуальным составом $metadata.
@@ -411,6 +414,9 @@ class MetadataReader(UserDict):
         в заблуждение.
         """
         with self._lock, load_mode(LOAD_MODE_METADATA):
+            if if_snapshot is not None and self.data is not if_snapshot:
+                return
+            previous = self.data
             objects = self._fetch_and_parse_metadata()
             # подмена целиком, а не пополнение на месте. Словарь читают чужие потоки — фоновая
             # выгрузка перебирает его на каждой странице (Replicator._full_load_tables), — и
@@ -423,11 +429,20 @@ class MetadataReader(UserDict):
             # пополнялся, и пропавший жил до перезапуска. Это было безопасно ровно потому, что
             # реестр синхронизировался удалением строк, — теперь он их помечает (см. _sync_objects),
             # и состояние выгрузки исчезновение объекта переживает.
-            self.data = objects
             if self.engine is not None:
-                self._sync_objects(list(self.keys()))
-            # после синхронизации: упади она — метаданные не считаются загруженными, и следующий
-            # цикл попробует снова, а не пойдёт работать с objects_table = None.
+                self._sync_objects(list(objects), snapshot=objects)
+            if self.is_loaded and self.on_types_changed is not None:
+                changes = {}
+                for name in previous.keys() & objects.keys():
+                    old, new = previous[name], objects[name]
+                    changed = {field: (old[field], new[field]) for field in old.keys() & new.keys()
+                               if old[field] != new[field]}
+                    if changed:
+                        changes[name] = changed
+                if changes:
+                    self.on_types_changed(objects, changes)
+            # Не теряем разницу типов, если синхронизация или постановка заказа не удалась.
+            self.data = objects
             self.is_loaded = True
 
     def _fetch_and_parse_metadata(self) -> dict:
@@ -507,7 +522,7 @@ class MetadataReader(UserDict):
 
     # --- Реестр объектов и состояния полной выгрузки (onecdc_metadata_objects) ---
 
-    def owner_of(self, object_full_name: str) -> str | None:
+    def owner_of(self, object_full_name: str, *, snapshot=None) -> str | None:
         """
         Владелец табличной части, либо None — объект самостоятельный.
 
@@ -519,10 +534,11 @@ class MetadataReader(UserDict):
         его части пишутся той же страницей (см. Replicator._full_load_tables — обратное
         отображение), и режим записи у них должен быть тот же.
         """
-        obj = self.get(object_full_name)
+        objects = self.data if snapshot is None else snapshot
+        obj = objects.get(object_full_name)
         if obj is None or not obj.is_table_part:
             return None
-        candidates = [name for name in self
+        candidates = [name for name in objects
                       if name != object_full_name and object_full_name.startswith(name + '_')]
         return max(candidates, key=len) if candidates else None
 
@@ -574,7 +590,7 @@ class MetadataReader(UserDict):
                          f"'Дата' or a column name like 'Data' "
                          f"(see onecdc_metadata_objects.fields / fields_en)")
 
-    def _sync_objects(self, object_names: list[str]) -> None:
+    def _sync_objects(self, object_names: list[str], *, snapshot=None) -> None:
         """
         Синхронизирует реестр с актуальным составом $metadata через dbmerge (delete): новые объекты
         вставляются, пропавшие из метаданных — удаляются из таблицы реестра.
@@ -588,6 +604,7 @@ class MetadataReader(UserDict):
         # полей объекта: оригинальные имена 1С и их транслит (= имена колонок в БД). Для удобного
         # просмотра состава объекта. Все три синхронизируются с $metadata.
         mapper = self.name_mapper
+        objects = self.data if snapshot is None else snapshot
         # Закрепляем имена всей конфигурации одной пачкой — иначе первый запуск на крупной базе
         # 1С тратит по транзакции на каждое из десятков тысяч имён (см. NameMapper.prefetch).
         # Заявляются все объекты $metadata, а не только те, что в плане обмена: так распределение
@@ -595,13 +612,13 @@ class MetadataReader(UserDict):
         mapper.prefetch(SCOPE_OBJECT, object_names)
         for object_full_name in object_names:
             # Область уникальности колонок — объект, поэтому и пачка на объект (см. field_scope).
-            mapper.prefetch(field_scope(object_full_name), self.get(object_full_name) or {})
+            mapper.prefetch(field_scope(object_full_name), objects.get(object_full_name) or {})
         # На json-колонке dbmerge сравнивает значения через IS DISTINCT FROM; у Postgres-типа json
         # нет оператора равенства — берём jsonb.
         json_type = JSONB() if self.engine.dialect.name == 'postgresql' else JSON()
         data = []
         for object_full_name in object_names:
-            obj = self.get(object_full_name)
+            obj = objects.get(object_full_name)
             field_names = list(obj.keys()) if obj is not None else []
             object_name, object_type = parse_object_full_name(object_full_name)
             data.append({
@@ -613,11 +630,15 @@ class MetadataReader(UserDict):
                 'fields_en': [mapper.map_field_name(f, object_full_name) for f in field_names],
                 # эти значения устанавливаются только при insert, из update они исключены
                 'full_load_is_required': False, 'last_full_load_dt': None,
+                'full_load_requested_at': None,
+                'full_load_request_reason': None, 'last_full_load_reason': None,
                 'last_full_load_rows_modified': None, 'last_full_load_minutes': None,
                 # Захват объекта под выгрузку (см. full_load_claim): ставится и снимается только
                 # тем, кто выгружает, поэтому здесь — лишь значения для вставки новой строки.
                 'full_load_owner': None, 'full_load_heartbeat_at': None})
             
+        # dbmerge добавляет недостающие колонки в существующий реестр, в том числе nullable
+        # full_load_requested_at. Старые заказы сохраняют свой флаг и получают NULL.
         with dbmerge(engine=self.engine, table_name=METADATA_OBJECTS_TABLE, data=data,
                      key=['object_full_name'],
                      # помечаем, а не удаляем. В строке реестра лежит не только описание объекта,
@@ -642,6 +663,9 @@ class MetadataReader(UserDict):
                                  'fields': json_type,
                                  'fields_en': json_type,
                                  'full_load_is_required': Boolean(),
+                                 'full_load_requested_at': DateTime(timezone=True),
+                                 'full_load_request_reason': String(),
+                                 'last_full_load_reason': String(),
                                  'last_full_load_dt': DateTime(timezone=True),
                                  'last_full_load_rows_modified': Integer(),
                                  'last_full_load_minutes': Float(),
@@ -653,6 +677,8 @@ class MetadataReader(UserDict):
                                  'merged_on': DateTime(timezone=True)
                                  },
                      skip_update_fields=['full_load_is_required', 'last_full_load_dt',
+                                         'full_load_requested_at',
+                                         'full_load_request_reason', 'last_full_load_reason',
                                          'last_full_load_rows_modified',
                                          'last_full_load_minutes',
                                          'full_load_owner',
@@ -684,35 +710,48 @@ class MetadataReader(UserDict):
                 "(full load claim, history) are left untouched",
                 marked, len(names), ', '.join(sorted(fresh)))
 
-    def require_full_load_if_new(self, object_full_name: str) -> None:
+    def require_full_load_if_new(self, object_full_name: str, *, enabled: bool = True,
+                                 reason: str = 'Object has never been fully loaded') -> bool:
         """
         Помечает объект как требующий полной выгрузки, если он ещё ни разу не выгружался целиком
         (last_full_load_dt IS NULL). Вызывается на каждый объект пакета SelectChanges — это и есть
         признак членства в плане обмена. Ключ реестра — полное имя (object_full_name): регистр и
         документ могут иметь одинаковое короткое имя. Если строки ещё нет (объект пришёл в пакете
         раньше, чем его увидела sync) — перечитываем метаданные (sync заведёт строку) и помечаем.
+        Возвращает True для нового заказа, а при enabled=False — нужно ли предупредить
+        об объекте без полной выгрузки и без уже существующего заказа.
         """
-        def _last_full_load_dt():
-            table = self.objects_table
-            with self.engine.begin() as conn:
-                return conn.execute(select(table.c.last_full_load_dt)
-                                    .where(table.c.object_full_name == object_full_name)).first()
+        return bool(self.request_new_objects([object_full_name], enabled=enabled, reason=reason))
 
-        row = _last_full_load_dt()
-        if row is None:
-            # Объект ещё не в реестре — перечитываем метаданные (get_metadata → _sync_objects
-            # вставит строку). Вне транзакции: get_metadata сам открывает соединения через dbmerge.
-            logger.info('Object %s not in registry yet, reloading metadata', object_full_name)
+    def request_new_objects(self, names, *, enabled: bool, reason: str) -> set[str]:
+        """Один снимок состояний на пакет. Не трогаем уже назначенные заказы и их причины."""
+        names = set(names)
+        if not names or (not enabled and self.objects_table is None):
+            return names
+        for attempt in range(2):
+            t = self.objects_table
+            with self.engine.connect() as conn:
+                rows = conn.execute(select(t.c.object_full_name, t.c.last_full_load_dt,
+                                           t.c.full_load_is_required).where(
+                    t.c.object_full_name.in_(names))).all()
+            missing = names - {r.object_full_name for r in rows}
+            if not enabled or not missing:
+                break
+            if attempt:
+                raise RuntimeError(f'Missing registry entries: {sorted(missing)}')
             self.get_metadata()
-            row = _last_full_load_dt()
+        new = {r.object_full_name for r in rows if not r.full_load_is_required
+               and r.last_full_load_dt is None}
+        if not enabled or not new:
+            return new | missing
+        with self.engine.begin() as conn:
+            return set(conn.scalars(update(t).where(t.c.object_full_name.in_(new),
+                t.c.last_full_load_dt.is_(None), t.c.full_load_is_required.is_not(True)).values(
+                full_load_is_required=True, full_load_request_reason=reason,
+                full_load_requested_at=func.clock_timestamp()).returning(t.c.object_full_name)))
 
-        if row is not None and row.last_full_load_dt is None:
-            table = self.objects_table
-            with self.engine.begin() as conn:
-                conn.execute(update(table).where(table.c.object_full_name == object_full_name)
-                             .values(full_load_is_required=True))
-
-    def require_full_load(self, object_full_name: str) -> None:
+    def require_full_load(self, object_full_name: str, *, reason: str = 'Manual request',
+                          only_if_idle: bool = False) -> datetime | None:
         """
         Помечает объект как требующий полной выгрузки безусловно — в отличие от
         require_full_load_if_new, которая срабатывает только для ни разу не выгружавшихся.
@@ -723,12 +762,42 @@ class MetadataReader(UserDict):
         """
         table = self.objects_table
         if table is None:
-            logger.warning('Cannot request a full load of %s: object registry is not set up '
-                           '(no engine)', object_full_name)
-            return
+            raise RuntimeError(f'Cannot queue {object_full_name}: object registry is not set up')
+        where = table.c.object_full_name == object_full_name
         with self.engine.begin() as conn:
-            conn.execute(update(table).where(table.c.object_full_name == object_full_name)
-                         .values(full_load_is_required=True))
+            row = conn.execute(select(table.c.full_load_is_required, table.c.full_load_request_reason,
+                                      table.c.full_load_owner).where(where).with_for_update()).first()
+            if row is None:
+                raise RuntimeError(f'Cannot queue {object_full_name}: missing registry entry')
+            if row.full_load_is_required:
+                if only_if_idle:
+                    return None
+                previous = row.full_load_request_reason
+                if previous:
+                    if row.full_load_owner or reason not in previous.split('\n'):
+                        reason = f'{previous}\n{reason}'
+                    else:
+                        reason = previous
+            return conn.execute(update(table).where(where).values(
+                full_load_is_required=True, full_load_request_reason=reason,
+                full_load_requested_at=func.clock_timestamp()).returning(
+                    table.c.full_load_requested_at)).scalar_one()
+
+    def start_full_load(self, name: str):
+        """Снимок заказа и граница прогона под одной короткой блокировкой строки."""
+        t = self.objects_table
+        with self.engine.begin() as conn:
+            row = conn.execute(select(t.c.full_load_is_required, t.c.full_load_request_reason,
+                                      t.c.absent_from_metadata).where(
+                t.c.object_full_name == name).with_for_update()).one()
+            return row, conn.scalar(select(func.clock_timestamp()))
+
+    def clear_recovery_request(self, conn, name, requested_at, owner):
+        """Прямой вызов может снять только собственную страховку, не чужой заказ."""
+        t = self.objects_table
+        conn.execute(update(t).where(t.c.object_full_name == name, t.c.full_load_owner == owner,
+                                     t.c.full_load_requested_at == requested_at).values(
+            full_load_is_required=False, full_load_requested_at=None, full_load_request_reason=None))
 
     def was_fully_loaded(self, object_full_name: str) -> bool:
         """
@@ -773,7 +842,9 @@ class MetadataReader(UserDict):
                        table.c.absent_from_metadata.is_not(True))).scalars())
 
     def mark_full_loaded(self, object_full_name: str, rows_modified: int | None = None,
-                         minutes: float | None = None) -> None:
+                         minutes: float | None = None, *, started_at: datetime | None = None,
+                         reason=None, owner=None, connection=None, recovery_at=None,
+                         initial_reason=None) -> bool:
         """
         Фиксирует успешную полную выгрузку: ставит last_full_load_dt=now(), снимает требование и
         записывает метрики прогона. Ключ — полное имя (object_full_name), а не короткое: имена
@@ -785,10 +856,38 @@ class MetadataReader(UserDict):
 
         minutes — сколько прогон занял, дробное. Нужно, чтобы понимать цену перевыгрузки объекта и
         замечать деградацию.
+
+        При переданном started_at заказ со временем не раньше старта сохраняется для следующего
+        прогона. NULL — ручной или старый заказ без отметки времени; он считается выполненным.
+        Без started_at вызов сохраняет прежнюю семантику: заказ снимается безусловно.
         """
         table = self.objects_table
-        with self.engine.begin() as conn:
-            conn.execute(update(table).where(table.c.object_full_name == object_full_name)
-                         .values(last_full_load_dt=func.now(), full_load_is_required=False,
+        pending = False
+        requested_at = None
+        pending_reason = None
+        if started_at is not None:
+            newer_order = (table.c.full_load_is_required.is_(True)
+                           & (table.c.full_load_requested_at >= started_at))
+            if recovery_at is not None:
+                newer_order &= table.c.full_load_requested_at != recovery_at
+            pending = case((newer_order, True), else_=False)
+            # Отделяем только точный префикс причин выполненного заказа. Внешний SQL
+            # мог заменить текст целиком; совпадающий новый заказ тоже не теряем.
+            remaining = table.c.full_load_request_reason
+            if initial_reason:
+                prefix = initial_reason + '\n'
+                remaining = case((func.left(remaining, len(prefix)) == prefix,
+                                  func.substr(remaining, len(prefix) + 1)), else_=remaining)
+            pending_reason = case((newer_order, remaining), else_=None)
+            requested_at = case((newer_order, table.c.full_load_requested_at), else_=None)
+        where = table.c.object_full_name == object_full_name
+        if owner is not None:
+            where &= table.c.full_load_owner == owner
+        with (self.engine.begin() if connection is None else nullcontext(connection)) as conn:
+            return conn.execute(update(table).where(where)
+                         .values(last_full_load_dt=func.now(), full_load_is_required=pending,
+                                 last_full_load_reason=reason, full_load_request_reason=pending_reason,
+                                 full_load_requested_at=requested_at,
                                  last_full_load_rows_modified=rows_modified,
-                                 last_full_load_minutes=minutes))
+                                 last_full_load_minutes=minutes)
+                         .returning(table.c.full_load_is_required)).scalar_one()

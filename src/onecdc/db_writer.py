@@ -6,19 +6,19 @@
 NameMapper, типы и первичный ключ приходят из метаданных.
 """
 
+import logging
 import random
 import time
 from datetime import datetime
 
 from sqlalchemy.exc import CompileError, DatabaseError, IntegrityError
-from sqlalchemy import (DateTime, Engine, Index, JSON, MetaData, Table, Integer, Numeric,
+from sqlalchemy import (DateTime, Engine, Index, JSON, MetaData, Table, Integer, Numeric, func,
                         inspect, text, tuple_, select, or_, and_, exists)
 from sqlalchemy.dialects.postgresql import JSONB
 from dbmerge import dbmerge, mergeResult, MergeTracker
 
 from onecdc.data_reader import (DataObject, EXCHANGE_MESSAGE_NO_FIELD, FULL_LOAD_MESSAGE_NO,
                                 IS_DELETED_OR_EMPTY_FIELD, VERSION_FIELDS)
-from onecdc.common_functions import DB_NOW_WITH_TIMEZONE
 from onecdc.db_logs import create_index_if_absent
 from onecdc.name_mapper import NameMapper, _short_hash, fit_identifier_length
 from onecdc.logging_config import get_logger
@@ -123,11 +123,15 @@ class DBWriter:
         request_full_load: Функция, которой передаётся имя объекта при смене типа колонки;
             `None` — не запрашивать полную выгрузку при смене типа.
         tracker: Внешний `MergeTracker` для записи в журнал dbmerge; `None` — без журнала.
+        type_change_log_level: Уровень сообщения о переименовании колонки или таблицы.
+        before_schema_change: Обработчик перед DDL существующей таблицы. Получает имя объекта,
+            новые колонки, изменения типов и список ключевых колонок со сменой типа.
     """
 
     def __init__(self, engine: Engine, name_mapper: NameMapper, schema: str | None = None,
                  temp_schema: str | None = None, lease_guard=None, request_full_load=None,
-                 tracker: MergeTracker | None = None):
+                 tracker: MergeTracker | None = None, *, type_change_log_level: int = logging.WARNING,
+                 before_schema_change=None):
         # Функция без аргументов, отдающая условие «объект всё ещё наш» (см. _still_ours), либо
         # None. Подставляет её тот, кто ведёт аренду, — writer про захваты ничего не знает.
         self.lease_guard = lease_guard
@@ -147,8 +151,10 @@ class DBWriter:
         # Функция «этому объекту нужна полная выгрузка» либо None. Подставляет её тот, кто ведёт
         # реестр объектов: writer знает про смену типа колонки, но не про план обмена.
         self._request_full_load = request_full_load
+        self._before_schema_change = before_schema_change
+        self._type_change_log_level = type_change_log_level
         # Таблицы, у которых состав типов уже сверен в этом процессе (см. _retype_changed_columns).
-        self._retyped_tables: set[str] = set()
+        self._retyped_tables: dict[str, tuple] = {}
         # Журнал merges (dbmerge.tracking) для витрин. None — журнал не ведём, как раньше.
         self.tracker = tracker
 
@@ -224,7 +230,10 @@ class DBWriter:
 
         # Тип поля мог поменяться в 1С — сверяем ДО merge: dbmerge заводит недостающие колонки,
         # но тип существующей не меняет, и запись упёрлась бы в несовместимость типов.
-        self._retype_changed_columns(table_name, object_name, data_types, key)
+        incoming = frozenset(records[0])
+        signature = (incoming, tuple(key), tuple((col, type(t)) for col, t in data_types.items()))
+        if self._retyped_tables.get(table_name) != signature:
+            self._retype_changed_columns(table_name, object_name, data_types, key, incoming)
 
         object_key = metadata_obj.object_key
         started_at = full_load_started_at
@@ -275,7 +284,16 @@ class DBWriter:
                     insert_condition=self._group_not_touched_since(
                         merge, mapped_object_key, started_at, object_name))
 
-        result = self._merge_with_retry(run_merge, table_name)
+        try:
+            result = self._merge_with_retry(run_merge, table_name)
+        except DatabaseError as exc:
+            self._retyped_tables.pop(table_name, None)
+            # Конкурирующий CDC/снимок мог добавить ту же колонку после нашей проверки.
+            if getattr(exc.orig, 'pgcode', None) != '42701':
+                raise
+            self._retype_changed_columns(table_name, object_name, data_types, key, incoming)
+            result = self._merge_with_retry(run_merge, table_name)
+        self._retyped_tables[table_name] = signature
         self._ensure_merged_on_index(table_name)
         return result
 
@@ -363,19 +381,19 @@ class DBWriter:
     def db_now(self) -> datetime:
         """
         Текущее время ПО часам БД — момент старта прогона полной выгрузки. Берётся из БД, а не из
-        Python, чтобы сравниваться с merged_on, который dbmerge штампует тем же now(). Вызывать
+        Python, чтобы сравниваться с merged_on и временем заказа выгрузки. Вызывать
         один раз на прогон, до чтения первой страницы: старт заведомо раньше любого чтения, поэтому
         отметка защищает с запасом.
 
-        Отсюда берётся только started_at прогона для пометки пропавших строк (см. full_load_keys).
+        Отметка нужна для подтверждения заказа и пометки пропавших строк (см. full_load_keys).
         Guard'ы страниц используют границу журнала dbmerge (MergeTracker.safe_boundary):
         «сейчас» перешагнуло бы строки, уже помеченные прошедшим
         merged_on, но ещё не закоммиченные.
 
-        Отметка возвращается с часовым поясом — см. DB_NOW_WITH_TIMEZONE.
+        clock_timestamp() возвращает фактическое время с часовым поясом, а не начало транзакции.
         """
         with self.engine.connect() as conn:
-            return conn.scalar(select(DB_NOW_WITH_TIMEZONE))
+            return conn.scalar(select(func.clock_timestamp()))
 
     # Guard'ы полной выгрузки по merged_on. Смысл один на все три: снимок читается долго и к моменту
     # записи может устареть, поэтому он не трогает то, что переписали уже после отметки его страницы.
@@ -467,7 +485,7 @@ class DBWriter:
         return Table(table_name, MetaData(), schema=self.schema, autoload_with=self.engine)
 
     def _retype_changed_columns(self, table_name: str, object_name: str,
-                                data_types: dict, key: list[str]) -> None:
+                                data_types: dict, key: list[str], incoming: frozenset) -> None:
         """
         Тип поля поменялся в 1С — отставляем старое в сторону и даём dbmerge завести новое.
 
@@ -493,12 +511,9 @@ class DBWriter:
         а не ERROR, и в обоих случаях в сообщении стоит новое имя отставленного — иначе старые
         значения потом не найти.
 
-        Сверка идёт один раз на таблицу за процесс: отражение стоит запроса, а save зовётся на
-        каждую страницу. Смена типа посреди прогона — случай исчезающий.
+        При изменении набора входных колонок или ожидаемых типов сверяем заново.
+        До любого переименования сообщаем все изменения одним вызовом.
         """
-        if table_name in self._retyped_tables:
-            return
-        self._retyped_tables.add(table_name)
         inspector = inspect(self.engine)
         if not inspector.has_table(table_name, schema=self.schema):
             return                      # таблицы ещё нет — заведёт dbmerge, сверять нечего
@@ -516,16 +531,21 @@ class DBWriter:
                 continue
             if expected != current:
                 changed[column] = (current, expected)
+        key_changed = [column for column in changed if column in key]
+        if self._before_schema_change is not None:
+            service = {self.name_mapper.map_field_name(f, object_name)
+                       for f in (IS_DELETED_OR_EMPTY_FIELD, EXCHANGE_MESSAGE_NO_FIELD)}
+            added = incoming - actual.keys() - service - {MERGED_ON_FIELD, INSERTED_ON_FIELD}
+            if added or changed:
+                self._before_schema_change(object_name, added, changed, key_changed)
         if not changed:
             return
-
-        key_changed = [column for column in changed if column in key]
+        if self._request_full_load is not None:
+            self._request_full_load(object_name)
         if key_changed:
             self._retire_table(table_name, object_name, changed, key_changed)
         else:
             self._retire_columns(table_name, object_name, changed, set(actual))
-        if self._request_full_load is not None:
-            self._request_full_load(object_name)
 
     def _retire_columns(self, table_name: str, object_name: str, changed: dict,
                         taken: set[str]) -> None:
@@ -538,10 +558,9 @@ class DBWriter:
             with self.engine.begin() as conn:
                 conn.execute(text(f'ALTER TABLE {full_name} RENAME COLUMN '
                                   f'{preparer.quote(column)} TO {preparer.quote(retired)}'))
-            logger.warning(
+            logger.log(self._type_change_log_level,
                 "%s: type of %s changed in 1C (%s -> %s). The old column was renamed to %s and is "
-                "no longer written; a new one will be created empty. A full load is requested to "
-                "fill it with history — without it the column fills from changes only",
+                "no longer written; a full load is needed to fill the new column with history",
                 table_name, column, current, expected, retired)
 
     def _retire_table(self, table_name: str, object_name: str, changed: dict,
@@ -555,12 +574,12 @@ class DBWriter:
         with self.engine.begin() as conn:
             conn.execute(text(f'ALTER TABLE {full_name} RENAME TO {preparer.quote(retired)}'))
         self._retire_indexes(table_name, retired)
-        logger.warning(
+        logger.log(self._type_change_log_level,
             "%s: type of KEY column(s) %s changed in 1C (%s). Renaming the column is impossible — "
             "a primary key column stays in the key and NOT NULL after a rename, and every insert "
             "would fail. The whole table was renamed to %s and a new one will be created empty; "
-            "its old rows cannot be matched to the source anyway. A full load is requested to fill "
-            "the new table — without it it fills from changes only",
+            "its old rows cannot be matched to the source anyway. A full load is needed to fill "
+            "the new table with history",
             table_name, ', '.join(key_changed),
             '; '.join(f'{c}: {old} -> {new}' for c, (old, new) in changed.items()), retired)
 

@@ -5,7 +5,7 @@
 Без живой 1С, но с локальным PostgreSQL (см. conftest.py).
 """
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text, update
 
 from onecdc.metadata_reader import MetadataReader
 
@@ -18,6 +18,52 @@ def _row(reader, object_full_name):
     t = reader.objects_table
     with reader.engine.connect() as c:
         return c.execute(select(t).where(t.c.object_full_name == object_full_name)).mappings().first()
+
+
+def test_request_timestamp_migration_keeps_pending_flag(db):
+    reader = _reader(db)
+    name = 'Catalog_A'
+    reader._sync_objects([name])
+    reader.require_full_load(name)
+    table_name = f'"{db.schema}".onecdc_metadata_objects'
+    with db.engine.begin() as conn:
+        conn.execute(text(f'ALTER TABLE {table_name} DROP COLUMN full_load_requested_at, '
+                          'DROP COLUMN full_load_request_reason, DROP COLUMN last_full_load_reason'))
+
+    # Новый процесс открывает реестр старой версии через обычную синхронизацию.
+    reader = _reader(db)
+    reader._sync_objects([name])
+    assert reader.list_full_load_required() == [name]
+    assert _row(reader, name)['full_load_requested_at'] is None
+    assert reader.objects_table.c.full_load_requested_at.type.timezone
+    assert _row(reader, name)['full_load_request_reason'] is None
+    reader.mark_full_loaded(name, reason='old request')
+    reader.require_full_load(name, reason='new request')
+    reader._sync_objects([name])
+    row = _row(reader, name)
+    assert row['last_full_load_reason'] == 'old request'
+    assert row['full_load_request_reason'] == 'new request'
+
+
+def test_request_at_exact_start_survives_completion_and_metadata_sync(db):
+    reader = _reader(db)
+    name = 'Catalog_A'
+    reader._sync_objects([name])
+    table = reader.objects_table
+    with db.engine.begin() as conn:
+        started_at = conn.scalar(select(func.clock_timestamp()))
+        conn.execute(update(table).where(table.c.object_full_name == name)
+                     .values(full_load_is_required=True, full_load_requested_at=started_at))
+
+    reader._sync_objects([name])
+    reader.mark_full_loaded(name, rows_modified=7, minutes=1.5, started_at=started_at)
+
+    row = _row(reader, name)
+    assert row['full_load_requested_at'] == started_at
+    assert row['full_load_is_required'] is True
+    assert row['last_full_load_dt'] is not None
+    assert row['last_full_load_rows_modified'] == 7
+    assert row['last_full_load_minutes'] == 1.5
 
 
 def test_a_vanished_object_is_marked_not_deleted(db):

@@ -8,10 +8,13 @@ Replicator связывает MetadataReader, ChangeReader, DataReader и DBWrit
 """
 
 import functools
+import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import requests
@@ -23,7 +26,7 @@ from onecdc.metadata_reader import SUPPORTED_TYPES, MetadataReader, type_mapping
 from onecdc.common_functions import (DB_NOW_WITH_TIMEZONE, ResponseTooLargeError,
                                      check_queue_guid, format_bytes, format_duration,
                                      instance_owner, odata_datetime_value)
-from onecdc.data_reader import (DataReader, FULL_LOAD_MESSAGE_NO,
+from onecdc.data_reader import (DataReader, SourceTypeError, FULL_LOAD_MESSAGE_NO,
                                 IS_DELETED_OR_EMPTY_FIELD, MAX_RESPONSE_BYTES)
 from onecdc.change_reader import ChangeReader
 from onecdc.full_load_claim import (CLAIM_HEARTBEAT_TTL, HEARTBEAT_FIELD,
@@ -362,6 +365,13 @@ def _check_automatic_full_load(automatic_full_load) -> bool:
     return automatic_full_load
 
 
+def _check_metadata_refresh_cycles(cycles) -> int:
+    """Интервал обновления $metadata в циклах CDC; 0 отключает плановый опрос."""
+    if isinstance(cycles, bool) or not isinstance(cycles, int) or cycles < 0:
+        raise ValueError(f'metadata_refresh_cycles must be an int >= 0 (got {cycles!r})')
+    return cycles
+
+
 def _check_batch_size(batch_size):
     """
     Размер страницы: целое больше нуля.
@@ -602,6 +612,16 @@ class FullLoadStopped(Exception):
     """
 
 
+@dataclass
+class _LoadRun:
+    name: str
+    log_id: int
+    partial: bool
+    processed: set[str] = field(default_factory=set)
+    recovery_at: datetime | None = None
+    records: int = 0
+
+
 class Replicator:
     """
     Читать изменения 1С и выполнять полные выгрузки через OData.
@@ -629,13 +649,16 @@ class Replicator:
             `None` — (60, 900). Для подтверждения пакета отдельно применяется (30, 30).
         full_load_workers: Размер пула фоновых полных выгрузок в `run_forever`, не меньше 1.
         log_retention_days: Срок хранения журнала загрузок в днях; `0` отключает автоочистку.
-        automatic_full_load: Автоматически назначать полную выгрузку новым объектам из CDC
-            и при смене типа поля. `False` не отключает уже назначенные и ручные выгрузки.
+        automatic_full_load: Автоматически назначать полную выгрузку новым объектам из CDC,
+            при добавлении поля в потоке изменений и при смене типа поля.
+            `False` не отключает уже назначенные и ручные выгрузки.
         max_response_bytes: Предел размера одного ответа с данными 1С в байтах
             (по умолчанию 512 МиБ); `None` снимает ограничение.
         tracker: Открытый внешний `dbmerge.MergeTracker` для отслеживания записей.
             Внешний журнал закрывает приложение. При `None` репликатор создаёт собственный
             журнал в `db_schema` и закрывает его в `close()`.
+        metadata_refresh_cycles: Через сколько прочитанных пакетов CDC перечитывать $metadata.
+            Пустые ответы считаются; `0` отключает только плановое обновление.
     """
 
     def __init__(self, odata_url: str, odata_auth: tuple[str, str] | None,
@@ -648,7 +671,8 @@ class Replicator:
                  log_retention_days: int = DEFAULT_LOG_RETENTION_DAYS,
                  automatic_full_load: bool = True,
                  max_response_bytes: int | None = MAX_RESPONSE_BYTES,
-                 tracker: MergeTracker | None = None):
+                 tracker: MergeTracker | None = None,
+                 metadata_refresh_cycles: int = 30):
         # Включаем вывод логов, если приложение не настроило логирование само.
         _ensure_handler()
         # Перехват SIGTERM/SIGINT ставим здесь, а не при запуске цикла: run_forever типовая точка
@@ -658,6 +682,8 @@ class Replicator:
 
         # Параметры проверяем здесь, а не по месту использования: неверный адрес или не тот guid
         # иначе оборачиваются ошибкой 1С посреди первого цикла, где уже не видно, что не так.
+        self._metadata_refresh_cycles = _check_metadata_refresh_cycles(metadata_refresh_cycles)
+        self._cycles_since_metadata_refresh = 0
         self.engine = _check_db_connection(_check_engine(engine))
         self.db_schema = _check_db_schema(db_schema)
         if tracker is not None:
@@ -711,6 +737,8 @@ class Replicator:
         # на стороне 1С. Исполнителем выгрузки репликатор остаётся в любом случае — помеченный
         # объект фоновые потоки возьмут и с False.
         self._automatic_full_load = _check_automatic_full_load(automatic_full_load)
+        self.metadata.on_types_changed = self._queue_metadata_type_changes
+        self._warned_unloaded_objects: set[str] = set()
         # Размер страницы, который 1С реально осилила по этому объекту (см. FULL_LOAD_MIN_BATCH).
         # Пишет только поток самой выгрузки, а он на объект один (захват не пускает второго).
         self._full_load_page_size: dict[str, int] = {}
@@ -746,13 +774,14 @@ class Replicator:
         # lease_guard вшивает «объект всё ещё наш» прямо в условие записи снимка. Проверять до
         # записи здесь мало: страница пишется минутами, и проверка успевает устареть — а условие
         # внутри оператора проверяет СУБД в момент записи (см. DBWriter._still_ours).
+        # Один контекст на весь обход, включая все окна и повторные чтения, не на поток пула.
+        self._load_run = ContextVar('onecdc_load_run', default=None)
         self.writer = DBWriter(engine=self.engine, name_mapper=self.name_mapper,
                                schema=self.db_schema, temp_schema=self.db_temp_schema,
                                lease_guard=self._full_load_lease_guard,
-                               # Смена типа колонки в 1С обесценивает уже загруженное: writer
-                               # отставляет старое в сторону, а наполнить новое историей может
-                               # только полная выгрузка (см. DBWriter._retype_changed_columns).
-                               request_full_load=self._request_full_load,
+                               before_schema_change=self._before_schema_change,
+                               type_change_log_level=(logging.INFO if self._automatic_full_load
+                                                      else logging.WARNING),
                                tracker=tracker)
         # Лог загрузки (строка на объект) пишет оркестратор: только здесь есть контекст обмена
         # (exchange_name/message_no), а writer универсален и может делать и полную перевыгрузку.
@@ -815,7 +844,8 @@ class Replicator:
 
         Узел захватывается до чтения. Если им владеет другой процесс, вызов пропускается.
         Самостоятельный вызов освобождает аренду в конце; внутри run_forever она сохраняется
-        между итерациями. Метаданные загружаются при необходимости.
+        между итерациями. Метаданные загружаются при необходимости и обновляются по счётчику
+        прочитанных циклов этого экземпляра.
 
         Ошибка сохранения прерывает вызов без подтверждения. Неподдерживаемые классы и объекты,
         исчерпавшие PARSE_FAILURE_LIMIT попыток разбора, могут быть пропущены с CHANGES LOST.
@@ -865,14 +895,24 @@ class Replicator:
 
     def _run_once_claimed(self, notify_changes: bool) -> None:
         """Тело цикла под захваченным узлом обмена (см. run_once)."""
-        # Первый вызов: грузим метаданные. Дальше не перечитываем — это делает сам data_reader
-        # при появлении нового объекта/поля (get_metadata держит is_loaded=True).
-        if not self.metadata.is_loaded:
+        refresh_cycles = self._metadata_refresh_cycles
+        refresh_due = refresh_cycles > 0 and self._cycles_since_metadata_refresh >= refresh_cycles
+        if not self.metadata.is_loaded or refresh_due:
+            if refresh_due:
+                logger.info('Refreshing 1C metadata after %s CDC cycles', self._cycles_since_metadata_refresh)
             self.metadata.get_metadata()
-        # Время пакета считаем от чтения из 1С и до конца всех merge — это то, что реально
-        # занимает цикл. Загрузка метаданных сюда не входит: она разовая и к пакету не относится.
+            # Если refresh не удался, оставляем счётчик на границе и повторяем до SelectChanges.
+            self._cycles_since_metadata_refresh = 0
+        # Время пакета считаем от чтения из 1С и до конца всех merge; обновление $metadata отдельно.
         started = time.monotonic()
-        self.changes.read_changes()
+        try:
+            self.changes.read_changes()
+        except SourceTypeError:
+            # Ответ уже получен. Даже несовместимый пакет приближает плановый refresh;
+            # не отправляем его ни в DBWriter, ни в механизм пропуска failed_objects.
+            if refresh_cycles:
+                self._cycles_since_metadata_refresh += 1
+            raise
         # Узел могли перехватить, пока 1С формировала пакет (а он бывает на десятки мегабайт).
         # Бросить работу здесь безопасно: набор перехватившего включает наш — он прочитает
         # то же самое и сохранит сам (см. DESIGN.md «Как 1С отдаёт изменения»). Проверка не ради
@@ -883,6 +923,8 @@ class Replicator:
             logger.warning("Exchange node %s was taken over while the package was being read — "
                            "dropping this cycle, the package will come again", self._queue_guid)
             return
+        if refresh_cycles:
+            self._cycles_since_metadata_refresh += 1
         self._save_changes()
         logger.info("Changes package %s processed in %s: %s rows",
                     self.changes.message_no, format_duration(time.monotonic() - started),
@@ -890,8 +932,7 @@ class Replicator:
         # Новые объекты пакета — в очередь на полную выгрузку. Отключается параметром
         # automatic_full_load: тогда репликатор только читает изменения, а выгрузку ставят руками
         # (флаг full_load_is_required) или расписанием.
-        if self._automatic_full_load:
-            self._require_full_load_for_new_objects()
+        self._require_full_load_for_new_objects()
         
         # Считаем и entry, и deleted-entry, а не только разобранные объекты. Раньше условием
         # было len(self.changes) > 0, и пакет из одних неподдерживаемых классов (константы,
@@ -1027,6 +1068,7 @@ class Replicator:
         поступая вложенными в его entry. Отдельная сущность в OData у них есть, но грузить их
         ею незачем и дороже — страница владельца приносит его табличные части целиком.
         """
+        candidates = []
         for object_full_name in dict.fromkeys([*self.changes, *self.changes.deletions]):
             metadata_obj = self.metadata.get(object_full_name)
             if metadata_obj is None:
@@ -1038,7 +1080,15 @@ class Replicator:
             if metadata_obj.is_table_part:
                 continue
 
-            self.metadata.require_full_load_if_new(object_full_name)
+            if object_full_name in self._warned_unloaded_objects:
+                continue
+            candidates.append(object_full_name)
+        reason = f'object from SelectChanges package {self.changes.message_no} has never been fully loaded'
+        new = self.metadata.request_new_objects(candidates, reason=reason, enabled=self._automatic_full_load)
+        for name in sorted(new):
+            self._log_automatic_full_load(name, reason)
+            if not self._automatic_full_load:
+                self._warned_unloaded_objects.add(name)
 
 
     def _save_changes(self) -> None:
@@ -1061,12 +1111,14 @@ class Replicator:
                                                key=lambda kv: save_order_key(kv[0])):
             log_id = self.onecdc_replicator_log.start(
                 self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES)
-            table_name = self.name_mapper.map_object_name(object_name)
-            result = self.writer.save(
-                object_name, data_object,
-                always_touch=self._under_full_load(object_name, claimed))
-            self.onecdc_replicator_log.write_result(log_id, result, finish=True)
-            self._warn_about_new_columns(table_name, result)
+            try:
+                result = self.writer.save(
+                    object_name, data_object,
+                    always_touch=self._under_full_load(object_name, claimed))
+                self.onecdc_replicator_log.write_result(log_id, result, finish=True)
+            except Exception as exc:
+                self.onecdc_replicator_log.failed(log_id, exc)
+                raise
 
     def _under_full_load(self, object_name: str, claimed: set[str]) -> bool:
         """
@@ -1081,28 +1133,32 @@ class Replicator:
         owner = self.metadata.owner_of(object_name)
         return owner is not None and owner in claimed
 
-    @staticmethod
-    def _warn_about_new_columns(table_name: str, result) -> None:
-        """
-        Новая колонка в таблице объекта — событие, о котором стоит знать, но не повод что-то
-        делать автоматически.
-
-        Раньше на него подписчикам заказывалась полная пересборка витрины. Смысла в этом нет.
-        Во-первых, витрину строит код обработчика, а он про колонку, которой вчера не было, ничего
-        не знает — её добавит человек, он же и закажет пересборку. Во-вторых, пересборка эту
-        колонку всё равно не наполнила бы: у строк, полученных до её появления, в источнике лежит
-        NULL, и пересборка прочитала бы тот же NULL. Дочитать значения может только полная
-        выгрузка объекта — и решать, нужна ли она, тоже человеку: новый реквизит может
-        не требоваться в КХД.
-
-        Исторически повод был другим: состав колонок «плавал» от пачки к пачке, потому что парсер
-        терял пустые реквизиты (поле, пустое у всех записей пачки, не создавало колонки).
-        Теперь пустой реквизит разбирается как NULL, и колонка заводится сразу — плавать нечему.
-        """
-        if result is not None and result.added_fields:
-            logger.warning("Table %s gained columns %s. Handlers that need them must be updated, "
-                           "and a full load of the object may be required to fill them for rows "
-                           "loaded earlier", table_name, sorted(result.added_fields))
+    def _before_schema_change(self, object_name, added, changed, key_changed):
+        """Решение до первого DDL: dbmerge фиксирует каждую новую колонку отдельно."""
+        reasons = []
+        if added:
+            reasons.append(f'new columns in {object_name}: {", ".join(sorted(added))}')
+        if changed:
+            detail = ', '.join(f'{c} ({a} -> {b})' for c, (a, b) in sorted(changed.items()))
+            kind = 'primary key' if key_changed else 'source column'
+            reasons.append(f'{kind} type changed in {object_name}: {detail}')
+        reason = '; '.join(reasons)
+        run = self._load_run.get()
+        if run is not None:
+            if run.partial:
+                reason += ' (detected during date-limited full load)'
+            elif object_name in run.processed or key_changed:
+                reason += ' (detected during full load)'
+            else:
+                # Первая запись данной таблицы, не первая страница очередного окна.
+                # Заказ уже выполняется — не продлеваем его. При отсутствии заказа
+                # страхуем прямой/плановый запуск на случай аварии после ALTER.
+                if self._automatic_full_load and run.recovery_at is None:
+                    run.recovery_at = self.metadata.require_full_load(
+                        run.name, reason=reason, only_if_idle=True)
+                logger.info('Current full load of %s covers %s', run.name, reason)
+                return
+        self._request_full_load(object_name, reason)
 
     def list_objects(self) -> list[str]:
         """
@@ -1157,7 +1213,8 @@ class Replicator:
                   date_from: date | datetime | str | None = None,
                   date_to: date | datetime | str | None = None,
                   mark_missing: bool = True,
-                  skip_if_busy: bool = True) -> int:
+                  skip_if_busy: bool = True, *, reason: str = 'direct call',
+                  record_completion: bool = False, _source: str = 'direct') -> int:
         """
         Прочитать объект 1С и обновить его таблицу вместе с табличными частями.
 
@@ -1165,8 +1222,8 @@ class Replicator:
         регистры с таким полем сразу используют окна. `$skip` не обеспечивает согласованного
         снимка меняющегося источника; ограничения описаны в DESIGN.md.
 
-        Вызов управляет захватом объекта, но не снимает запрос полной выгрузки и не записывает
-        дату и метрики завершения в реестр объектов. При остановке между страницами вызывается
+        По умолчанию вызов управляет захватом объекта, но не записывает завершение в реестр
+        объектов. При остановке между страницами вызывается
         FullLoadStopped; незавершённый прогон не помечает непрочитанные строки отсутствующими.
 
         Args:
@@ -1182,6 +1239,10 @@ class Replicator:
             mark_missing: После успешного чтения помечать строки, отсутствующие в загруженной области.
             skip_if_busy: Пропустить занятый объект, записать предупреждение и вернуть `0`.
                 При `False` вместо пропуска вызывается `FullLoadBusy`.
+            reason: Причина запуска для журнала.
+            record_completion: При успешной выгрузке всего объекта записать метрики и снять
+                только заказ, поступивший до старта. Для ограниченного периода недопустимо.
+            _source: Внутренний источник запуска для журнала: direct, cron или queue.
 
         Returns:
             Сумма изменений строк по страницам и шагу пометки, не число прочитанных
@@ -1197,10 +1258,65 @@ class Replicator:
         batch_size = _check_batch_size(batch_size)
         date_from = _check_period_bound(date_from, 'date_from')
         date_to = _check_period_bound(date_to, 'date_to')
+        if record_completion and (date_from is not None or date_to is not None):
+            raise ValueError('record_completion requires a full load without date bounds')
         object_name = self.metadata.resolve_object_name(object_name)
         self._refuse_table_part(object_name)
         if date_field:
             date_field = self.metadata.resolve_field_name(object_name, date_field)
+
+        def load() -> int:
+            # Один старт по часам БД для пометки пропавших строк и подтверждения заказа.
+            # Берём после захвата: заказы из времени ожидания обслужит этот прогон.
+            registered = self.metadata.objects_table is not None
+            start_reason = reason
+            if registered:
+                order, started_at = self.metadata.start_full_load(object_name)
+                if _source == 'queue':
+                    if not order.full_load_is_required or order.absent_from_metadata:
+                        logger.debug('Skipping stale full-load job for %s', object_name)
+                        return 0
+                    start_reason = order.full_load_request_reason or 'pending request; reason not specified'
+            else:
+                started_at = self.writer.db_now()
+            start_reason = '; '.join(start_reason.splitlines()) or 'reason not specified'
+            started = time.monotonic()
+            log = self.onecdc_replicator_log
+            log_id = log.start(self._owner_label, object_name, None, LOAD_TYPE_FULL,
+                               source=_source, reason=start_reason)
+            run = _LoadRun(object_name, log_id, date_from is not None or date_to is not None)
+            token = self._load_run.set(run)
+            pending = False
+            try:
+                logger.info('Full load of %s started: source=%s, reason=%s, period=%s, batch_size=%s',
+                            object_name, _source, start_reason, _selection_title(date_from, date_to), batch_size)
+                rows_modified = self._load_object(object_name, batch_size=batch_size,
+                                                  date_field=date_field, date_from=date_from,
+                                                  date_to=date_to, mark_missing=mark_missing,
+                                                  started_at=started_at)
+                self._check_not_stopping(object_name)
+                with self.engine.begin() as conn:
+                    if registered and record_completion:
+                        pending = self.metadata.mark_full_loaded(
+                            object_name, rows_modified=rows_modified, reason=start_reason,
+                            minutes=round((time.monotonic() - started) / 60, 3),
+                            started_at=started_at, owner=self._full_load_claim.owner,
+                            initial_reason=order.full_load_request_reason,
+                            recovery_at=run.recovery_at, connection=conn)
+                    elif run.recovery_at is not None:
+                        self.metadata.clear_recovery_request(conn, object_name, run.recovery_at,
+                                                             self._full_load_claim.owner)
+                    log.write_result(log_id, finish=True, connection=conn)
+            except Exception as exc:
+                log.failed(log_id, exc, stopped=isinstance(exc, FullLoadStopped))
+                raise
+            finally:
+                self._load_run.reset(token)
+            logger.info('Full load of %s finished (%s records, %s rows modified, %s)',
+                        object_name, run.records, rows_modified, format_duration(time.monotonic() - started))
+            if pending:
+                logger.info('A newer full-load request remains pending for %s', object_name)
+            return rows_modified
 
         # Захват — здесь, а не у вызывающего: занимать объект до того, как загружены
         # метаданные, бессмысленно (реестра ещё нет, занимать негде — CDC-33), а после них это
@@ -1213,9 +1329,7 @@ class Replicator:
             # заслон на его отсутствие нельзя.
             logger.warning("Full load of %s runs without a claim: the object registry is not "
                            "ready", object_name)
-            return self._load_object(object_name, batch_size=batch_size, date_field=date_field,
-                                     date_from=date_from, date_to=date_to,
-                                     mark_missing=mark_missing)
+            return load()
         with self._full_load_claim.hold(object_name) as claimed:
             if not claimed:
                 if not skip_if_busy:
@@ -1225,12 +1339,10 @@ class Replicator:
                 logger.warning("Full load of %s is already running elsewhere, skipping",
                                object_name)
                 return 0
-            return self._load_object(object_name, batch_size=batch_size, date_field=date_field,
-                                     date_from=date_from, date_to=date_to,
-                                     mark_missing=mark_missing)
+            return load()
 
     def _load_object(self, object_name: str, *, batch_size: int, date_field: str | None,
-                     date_from, date_to, mark_missing: bool) -> int:
+                     date_from, date_to, mark_missing: bool, started_at: datetime) -> int:
         """
         Сама выгрузка: имена уже разрешены, объект уже занят (см. full_load). Отдельным методом
         только ради этого — чтобы захват и освобождение были видны одним блоком, а не терялись
@@ -1238,6 +1350,7 @@ class Replicator:
         """
         # Ключ сортировки: справочник/документ → [Ref_Key], регистраторный → [Recorder]/
         # [Recorder_Key], независимый регистр → весь первичный ключ (составной ключ).
+        initial_metadata = self.metadata.get(object_name)
         key_fields = self._full_load_key(object_name)
         date_filter = self._build_date_filter(object_name, date_field, date_from, date_to)
 
@@ -1248,16 +1361,20 @@ class Replicator:
         # след автора строки для guard'а вставки (см. FULL_LOAD_MESSAGE_NO).
         reader.exchange_message_no = FULL_LOAD_MESSAGE_NO
 
-        # Момент старта прогона по часам БД: по нему помечаются пропавшие строки в конце прогона
-        # (guard'ы save берут свою отметку на каждую страницу, см. ниже).
-        started_at = self.writer.db_now()
-
         # Поле, по которому объект можно порезать на периоды, если он окажется глубоким.
         partition_field = self._partition_date_field(object_name, date_field)
+        selection_fields = set(key_fields) | {f for f in (date_field, partition_field) if f}
 
-        log_id = self.onecdc_replicator_log.start(self._owner_label, object_name,
-                                                  None, LOAD_TYPE_FULL)
-        logger.info("Full load of %s started (batch_size=%s, key=%s, date_filter=%s, "
+        def check_selection(snapshot):
+            current = snapshot.get(object_name)
+            if (current is None or current.primary_key != initial_metadata.primary_key
+                    or any(current.get(f) != initial_metadata.get(f) for f in selection_fields)):
+                raise SourceTypeError(f'{object_name}: full-load sort key or filter changed in $metadata; '
+                                      'restart the full load from the first page')
+
+        run = self._load_run.get()
+        log_id = run.log_id
+        logger.debug("Full load of %s (batch_size=%s, key=%s, date_filter=%s, "
                     "partition_field=%s)", object_name, batch_size, key_fields,
                     date_filter, partition_field)
         total = 0
@@ -1276,7 +1393,8 @@ class Replicator:
             if keys is not None:
                 stack.enter_context(keys)
             page_args = dict(reader=reader, key_fields=key_fields,
-                             batch_size=batch_size, keys=keys, log_id=log_id)
+                             batch_size=batch_size, keys=keys, log_id=log_id,
+                             check_selection=check_selection)
             if partition_field and self._is_record_set_object(object_name):
                 # Регистр в режиме набора записей читаем окнами сразу. На любой запрос к нему 1С
                 # поднимает в память сервера приложений все строки выборки и только потом
@@ -1323,6 +1441,7 @@ class Replicator:
                 rows_modified += modified
 
             if keys is not None:
+                check_selection(self.metadata.data)
                 # Пометка — только здесь, после последней страницы: прогон, упавший на середине,
                 # объявил бы «пропавшим» весь непрочитанный хвост объекта.
                 rows_modified += self._mark_missing_rows(
@@ -1330,16 +1449,14 @@ class Replicator:
                     date_column=(self.name_mapper.map_field_name(date_field, object_name)
                                  if date_field else None),
                     date_from=date_from, date_to=date_to)
-        self.onecdc_replicator_log.write_result(log_id, finish=True)
-        logger.info("Full load of %s finished (%s records, %s rows modified)",
-                    object_name, total, rows_modified)
+        run.records = total
         return rows_modified
 
 
     def _load_pages(self, object_name: str, *, reader: DataReader, key_fields: list[str],
                     extra_filter: str | None, batch_size: int, keys, log_id,
                     max_pages: int | None, selection: str,
-                    can_cut: bool = False) -> tuple[int, int, bool]:
+                    can_cut: bool = False, check_selection=None) -> tuple[int, int, bool]:
         """
         Постраничное чтение одной выборки (объект целиком либо его окно по периоду) с записью
         каждой страницы. Возвращает (сколько записей прочитано, сколько строк изменено, дочитано ли
@@ -1390,6 +1507,8 @@ class Replicator:
             logger.info("Full load of %s: reading %s $skip=%s $top=%s",
                         object_name, selection, skip, page_size)
             request_started = time.monotonic()
+            if check_selection is not None:
+                check_selection(self.metadata.data)
             try:
                 page = reader.read_object(object_name, top=page_size, key_fields=key_fields,
                                           extra_filter=extra_filter, skip=skip)
@@ -1442,6 +1561,9 @@ class Replicator:
                 logger.warning("Full load of %s: page failed, retrying with batch_size=%s "
                                "(and not going above it again)", object_name, page_size)
                 continue
+            if check_selection is not None:
+                check_selection(reader._response_metadata or self.metadata.data)
+                check_selection(self.metadata.data)
             # Чем ответ обошёлся. На DEBUG, потому что при INFO строка выше уже отвечает на
             # вопрос «что сейчас читается», а вес и время нужны, когда разбираются, почему
             # страница ужалась или окно оказалось тяжёлым.
@@ -1455,11 +1577,11 @@ class Replicator:
                 keys.add(self._page_keys(object_name, reader))
             for obj_name, data_object in reader.items():
                 # Много страниц/объектов пишутся в одну строку лога — счётчики суммируются в БД.
-                table_name = self.name_mapper.map_object_name(obj_name)
                 result = self.writer.save(obj_name, data_object,
                                           full_load_started_at=page_started_at)
                 self.onecdc_replicator_log.write_result(log_id, result)
-                self._warn_about_new_columns(table_name, result)
+                if result is not None and data_object.data_length:
+                    self._load_run.get().processed.add(obj_name)
                 rows_modified += _rows_modified(result)
             total += page
             pages += 1
@@ -1633,16 +1755,36 @@ class Replicator:
         walk(anchor, up=False, oldest=oldest)
         return total, rows_modified
 
-    def _request_full_load(self, object_name: str) -> None:
-        """Заказывает объекту полную выгрузку. Если автоматические выгрузки выключены, заказ не
-        ставим — иначе он висел бы в реестре вечно, — но говорим об этом громко: наполнить новую
-        колонку историей иначе нечем, данные потекут только потоком изменений."""
-        if not self._automatic_full_load:
-            logger.warning("Full load of %s is needed but automatic_full_load=False: the new "
-                           "column/table will fill from changes only, without history. Run "
-                           "full_load(%r) when convenient", object_name, object_name)
-            return
-        self.metadata.require_full_load(object_name)
+    def _request_full_load(self, object_name: str, reason: str) -> None:
+        """Назначить повторную выгрузку после изменения схемы или предупредить об её отсутствии."""
+        object_name = self.metadata.owner_of(object_name) or object_name
+        if self._automatic_full_load:
+            self.metadata.require_full_load(object_name, reason=reason)
+        self._log_automatic_full_load(object_name, reason)
+
+    def _queue_metadata_type_changes(self, snapshot, changes) -> None:
+        """Заказать всю историю до публикации новых типов, даже если в CDC нет строк."""
+        by_owner = {}
+        for name, fields in sorted(changes.items()):
+            owner = self.metadata.owner_of(name, snapshot=snapshot)
+            if snapshot[name].is_table_part and owner is None:
+                logger.warning('Cannot queue full load for %s: no table part owner in $metadata', name)
+                continue
+            detail = ', '.join(f'{field} ({old} -> {new})'
+                               for field, (old, new) in sorted(fields.items()))
+            by_owner.setdefault(owner or name, []).append(f'{name}: {detail}')
+        for owner, reasons in by_owner.items():
+            reason = 'field types changed in $metadata: ' + '; '.join(reasons)
+            if self._automatic_full_load:
+                self.metadata.require_full_load(owner, reason=reason)
+            self._log_automatic_full_load(owner, reason)
+
+    def _log_automatic_full_load(self, object_name: str, reason: str) -> None:
+        if self._automatic_full_load:
+            logger.info("Full load of %s queued: %s", object_name, reason)
+        else:
+            logger.warning("Full load of %s not queued (automatic_full_load=False): %s. "
+                           "Run full_load(%r) to load history", object_name, reason, object_name)
 
     def _is_record_set_object(self, object_name: str) -> bool:
         """
@@ -2059,7 +2201,12 @@ class Replicator:
         try:
             while not stop.requested:
                 try:
-                    self.run_once()
+                    try:
+                        self.run_once()
+                    except SourceTypeError as exc:
+                        # Повторяем с обычным интервалом, чтобы не отодвигать плановый GET.
+                        # Уже назначенные полные выгрузки при этом не блокируются.
+                        logger.warning('CDC package not saved or confirmed: %s', exc)
                     self._dispatch_full_loads(executor)
                     delay = interval
                 except Exception as exc:
@@ -2194,14 +2341,12 @@ class Replicator:
         """Фоновая полная выгрузка одного объекта; на успехе фиксирует mark_full_loaded вместе с
         метриками прогона. При ошибке флаг full_load_is_required остаётся → ретрай на следующем
         цикле, а метрики не пишутся: они описывают завершённую выгрузку."""
-        started = time.monotonic()
         try:
             # skip_if_busy=False: занят объект или нет, решает сам full_load — он же и занимает.
             # Но нам этот случай надо отличить от «выгрузили, расхождений нет»: отметить объект
             # выгруженным, не выгрузив его, значит снять заказ и больше к нему не вернуться.
-            rows_modified = self.full_load(object_full_name, skip_if_busy=False)
-            self.metadata.mark_full_loaded(object_full_name, rows_modified=rows_modified,
-                                           minutes=round((time.monotonic() - started) / 60, 3))
+            self.full_load(object_full_name, skip_if_busy=False, record_completion=True,
+                           _source='queue')
             self._full_load_retry_at.pop(object_full_name, None)
             self._full_load_delay.pop(object_full_name, None)
         except FullLoadBusy:
