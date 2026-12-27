@@ -84,6 +84,30 @@ def test_main_loop_mode(monkeypatch):
     assert rep.calls == [("forever", (), {"interval": 5.0})]
 
 
+def test_loop_retries_database_connection_but_once_fails(monkeypatch, caplog):
+    _set_env(monkeypatch, ONECDC_MODE="loop", ONECDC_POLL_INTERVAL="5")
+    rep = _FakeReplicator()
+    waits = []
+    attempts = []
+
+    def build(**kwargs):
+        attempts.append(True)
+        if len(attempts) < 3 or entry.os.environ['ONECDC_MODE'] == 'once':
+            raise ConnectionError('database unavailable')
+        return rep
+
+    monkeypatch.setattr(entry, 'Replicator', build)
+    monkeypatch.setattr(entry.StopSignal, 'wait', lambda self, delay: waits.append(delay))
+    entry.main()
+    assert waits == [5, 10] and rep.calls == [("forever", (), {"interval": 5.0})]
+    assert 'Cannot initialize PostgreSQL' in caplog.text
+
+    monkeypatch.setenv('ONECDC_MODE', 'once')
+    with pytest.raises(SystemExit, match='database unavailable'):
+        entry.main()
+    assert waits == [5, 10]
+
+
 def test_main_loop_is_default(monkeypatch):
     _set_env(monkeypatch)   # без ONECDC_MODE → loop, период по умолчанию 60
     rep = _FakeReplicator()

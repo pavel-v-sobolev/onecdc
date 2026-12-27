@@ -630,6 +630,7 @@ class MetadataReader(UserDict):
                 'fields_en': [mapper.map_field_name(f, object_full_name) for f in field_names],
                 # эти значения устанавливаются только при insert, из update они исключены
                 'full_load_is_required': False, 'last_full_load_dt': None,
+                'pending_cdc_message': None,
                 'full_load_requested_at': None,
                 'full_load_request_reason': None, 'last_full_load_reason': None,
                 'last_full_load_rows_modified': None, 'last_full_load_minutes': None,
@@ -663,6 +664,7 @@ class MetadataReader(UserDict):
                                  'fields': json_type,
                                  'fields_en': json_type,
                                  'full_load_is_required': Boolean(),
+                                 'pending_cdc_message': Integer(),
                                  'full_load_requested_at': DateTime(timezone=True),
                                  'full_load_request_reason': String(),
                                  'last_full_load_reason': String(),
@@ -677,6 +679,7 @@ class MetadataReader(UserDict):
                                  'merged_on': DateTime(timezone=True)
                                  },
                      skip_update_fields=['full_load_is_required', 'last_full_load_dt',
+                                         'pending_cdc_message',
                                          'full_load_requested_at',
                                          'full_load_request_reason', 'last_full_load_reason',
                                          'last_full_load_rows_modified',
@@ -723,7 +726,25 @@ class MetadataReader(UserDict):
         """
         return bool(self.request_new_objects([object_full_name], enabled=enabled, reason=reason))
 
-    def request_new_objects(self, names, *, enabled: bool, reason: str) -> set[str]:
+    def remember_cdc_objects(self, names, message_no: int) -> None:
+        """До ACK сохраняем первое появление. Сам заказ можно повторить после ACK."""
+        t = self.objects_table
+        with self.engine.begin() as conn:
+            present = set(conn.scalars(select(t.c.object_full_name).where(t.c.object_full_name.in_(names))))
+            if missing := set(names) - present:
+                raise RuntimeError(f'Missing registry entries before CDC confirmation: {sorted(missing)}')
+            conn.execute(update(t).where(t.c.object_full_name.in_(names),
+                t.c.last_full_load_dt.is_(None), t.c.full_load_is_required.is_not(True),
+                t.c.pending_cdc_message.is_(None)).values(pending_cdc_message=message_no))
+
+    def pending_cdc_objects(self) -> dict[str, int]:
+        t = self.objects_table
+        with self.engine.connect() as conn:
+            return dict(conn.execute(select(t.c.object_full_name, t.c.pending_cdc_message).where(
+                t.c.pending_cdc_message.is_not(None))).all())
+
+    def request_new_objects(self, names, *, enabled: bool, reason: str,
+                            deferred: set[str] | None = None) -> set[str]:
         """Один снимок состояний на пакет. Не трогаем уже назначенные заказы и их причины."""
         names = set(names)
         if not names or (not enabled and self.objects_table is None):
@@ -738,16 +759,27 @@ class MetadataReader(UserDict):
             if not enabled or not missing:
                 break
             if attempt:
-                raise RuntimeError(f'Missing registry entries: {sorted(missing)}')
-            self.get_metadata()
+                if deferred is None:
+                    raise RuntimeError(f'Missing registry entries: {sorted(missing)}')
+                deferred.update(missing)
+            else:
+                try:
+                    self.get_metadata()
+                except Exception:
+                    if deferred is None:
+                        raise
+                    deferred.update(missing)
+                    break
         new = {r.object_full_name for r in rows if not r.full_load_is_required
                and r.last_full_load_dt is None}
-        if not enabled or not new:
+        if not enabled:
             return new | missing
+        if not new:
+            return set()
         with self.engine.begin() as conn:
             return set(conn.scalars(update(t).where(t.c.object_full_name.in_(new),
                 t.c.last_full_load_dt.is_(None), t.c.full_load_is_required.is_not(True)).values(
-                full_load_is_required=True, full_load_request_reason=reason,
+                full_load_is_required=True, full_load_request_reason=reason, pending_cdc_message=None,
                 full_load_requested_at=func.clock_timestamp()).returning(t.c.object_full_name)))
 
     def require_full_load(self, object_full_name: str, *, reason: str = 'Manual request',
@@ -779,7 +811,7 @@ class MetadataReader(UserDict):
                     else:
                         reason = previous
             return conn.execute(update(table).where(where).values(
-                full_load_is_required=True, full_load_request_reason=reason,
+                full_load_is_required=True, full_load_request_reason=reason, pending_cdc_message=None,
                 full_load_requested_at=func.clock_timestamp()).returning(
                     table.c.full_load_requested_at)).scalar_one()
 
@@ -886,6 +918,7 @@ class MetadataReader(UserDict):
         with (self.engine.begin() if connection is None else nullcontext(connection)) as conn:
             return conn.execute(update(table).where(where)
                          .values(last_full_load_dt=func.now(), full_load_is_required=pending,
+                                 pending_cdc_message=None,
                                  last_full_load_reason=reason, full_load_request_reason=pending_reason,
                                  full_load_requested_at=requested_at,
                                  last_full_load_rows_modified=rows_modified,

@@ -11,6 +11,7 @@ from conftest import TEST_QUEUE_GUID
 from onecdc import Replicator
 from onecdc.data_reader import DataReader, SourceTypeError
 from onecdc.metadata_reader import MetadataObject, MetadataReader
+from onecdc.replicator import PARSE_FAILURE_LIMIT
 
 OWNER = 'Document_Test'
 PART = OWNER + '_Rows'
@@ -31,6 +32,69 @@ def _rep(db, **options):
     return Replicator('http://fake/odata/standard.odata', None, db.engine,
                       exchange_name='Test', queue_guid=TEST_QUEUE_GUID, db_schema=db.schema,
                       **options)
+
+
+def test_new_field_after_failed_refresh_is_retried_without_periodic_poll(db, monkeypatch):
+    with _rep(db, metadata_refresh_cycles=0) as rep:
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            if len(calls) == 2:
+                raise ConnectionError
+            obj = _schema('String')
+            if len(calls) > 2:
+                obj['New'] = 'Int64'
+            return {OWNER: obj}
+
+        monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', fetch)
+        rep.metadata.get_metadata()
+        entry = _entry('v')
+        entry['content']['m:properties']['d:New'] = {'@m:type': 'Edm.Int64', '#text': '123'}
+        rep.changes.read_data_entries([entry])
+        rep.changes.read_data_entries([entry])
+        assert len(calls) == 3 and rep.changes[OWNER].data['New'] == [123]
+
+
+@pytest.mark.parametrize('crash', [True, False])
+def test_once_recovers_unassigned_object_after_restart(db, monkeypatch, crash):
+    def fetch():
+        return {OWNER: _schema('String'), 'Catalog_Other': _schema('String', 'Catalog_Other')}
+
+    with _rep(db) as rep:
+        def read():
+            rep.changes.message_no = rep.changes.exchange_message_no = 17
+            rep.changes.entries_read = 1
+            rep.changes.read_data_entries([_entry('saved')])
+
+        def confirm():
+            assert rep.metadata.pending_cdc_objects() == {OWNER: 17}
+            sent.append(17)
+            if crash:
+                raise SystemExit
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError('queue unavailable')
+
+        sent = []
+        monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', fetch)
+        monkeypatch.setattr(rep.changes, 'read_changes', read)
+        monkeypatch.setattr(rep.changes, 'notify_changes_received', confirm)
+        monkeypatch.setattr(rep.metadata, 'request_new_objects', unavailable)
+        if crash:
+            with pytest.raises(SystemExit):
+                rep.run_once()
+        else:
+            rep.run_once()
+        assert sent == [17] and not rep.metadata.list_full_load_required()
+
+    with _rep(db) as restarted:
+        monkeypatch.setattr(restarted.metadata, '_fetch_and_parse_metadata', fetch)
+        monkeypatch.setattr(restarted.changes, 'read_changes', lambda: None)
+        restarted.changes.entries_read = 0
+        restarted.run_once()
+        assert restarted.metadata.list_full_load_required() == [OWNER]
+        assert not restarted.metadata.pending_cdc_objects()
 
 
 @pytest.mark.parametrize('options, interval', [({}, 30), ({'metadata_refresh_cycles': 2}, 2),
@@ -75,7 +139,7 @@ def test_refresh_orders_history_for_owner_without_cdc_rows(db, monkeypatch, enab
             assert f'{PART}: Value (String -> Double)' in reason
 
 
-def test_conversion_error_advances_count_but_does_not_save_or_confirm(db, monkeypatch):
+def test_conversion_error_triggers_refresh_before_skipping(db, monkeypatch):
     with _rep(db, metadata_refresh_cycles=2) as rep:
         events = []
 
@@ -92,16 +156,35 @@ def test_conversion_error_advances_count_but_does_not_save_or_confirm(db, monkey
         monkeypatch.setattr(rep.changes, 'read_changes', read)
         monkeypatch.setattr(rep, '_save_changes', lambda: events.append('save'))
         monkeypatch.setattr(rep, '_confirm_package', lambda: events.append('confirm'))
-        for _ in range(2):
-            with pytest.raises(SourceTypeError, match='cannot convert value to Int64'):
-                rep.run_once()
-        assert events == ['refresh', 'poll', 'poll']
         rep.run_once()
-        assert events == ['refresh', 'poll', 'poll', 'refresh', 'poll', 'save', 'confirm']
+        assert events == ['refresh', 'poll', 'refresh', 'save', 'confirm']
         assert rep.changes[OWNER].data['Value'] == [Decimal('12.5')]
 
 
-def test_failed_scheduled_refresh_retries_before_next_poll(db, monkeypatch):
+@pytest.mark.parametrize('value', ['bad integer', {'@m:type': 'Edm.Double', '#text': '12.5'}])
+def test_unresolved_cdc_type_error_has_bounded_retries(db, monkeypatch, caplog, value):
+    good = 'Catalog_Good'
+    with _rep(db, metadata_refresh_cycles=0) as rep:
+        monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata',
+                            lambda: {OWNER: _schema('Int64'), good: _schema('String', good)})
+
+        def read():
+            rep.changes.message_no, rep.changes.entries_read = 1, 2
+            rep.changes.exchange_message_no = 1
+            rep.changes.read_data_entries([_entry(value), _entry('saved', good)])
+
+        sent = []
+        monkeypatch.setattr(rep.changes, 'read_changes', read)
+        monkeypatch.setattr(rep.changes, 'notify_changes_received', lambda: sent.append(1))
+        for _ in range(PARSE_FAILURE_LIMIT - 1):
+            rep.run_once()
+            assert not sent
+        rep.run_once()
+        assert sent == [1] and OWNER not in rep.changes and good in rep.changes
+        assert 'CHANGES LOST' in caplog.text and OWNER in caplog.text
+
+
+def test_failed_scheduled_refresh_does_not_block_poll(db, monkeypatch, caplog):
     with _rep(db, metadata_refresh_cycles=1) as rep:
         events = []
 
@@ -115,11 +198,11 @@ def test_failed_scheduled_refresh_retries_before_next_poll(db, monkeypatch):
         monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', fetch)
         monkeypatch.setattr(rep.changes, 'read_changes', lambda: events.append('poll'))
         rep.run_once()
-        with pytest.raises(RuntimeError, match='metadata unavailable'):
-            rep.run_once()
-        assert events == ['refresh', 'poll', 'refresh']
         rep.run_once()
-        assert events == ['refresh', 'poll', 'refresh', 'refresh', 'poll']
+        assert events == ['refresh', 'poll', 'refresh', 'poll']
+        assert 'continuing CDC with the last snapshot' in caplog.text
+        rep.run_once()
+        assert events == ['refresh', 'poll', 'refresh', 'poll', 'refresh', 'poll']
 
 
 @pytest.mark.parametrize('value, expected', [('00123', '00123'),

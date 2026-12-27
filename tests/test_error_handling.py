@@ -212,3 +212,34 @@ def test_backoff_resets_after_success(db, monkeypatch):
 
     assert delays == [120.0, 240.0, 60.0]
 
+
+def test_cdc_failure_does_not_prevent_dispatch(db, monkeypatch):
+    repl = _replicator(db)
+    events = []
+
+    def read():
+        events.append('cdc')
+        raise requests.ConnectionError('1C unavailable')
+
+    monkeypatch.setattr(repl, 'run_once', read)
+    monkeypatch.setattr(repl, '_dispatch_full_loads', lambda executor: events.append('dispatch'))
+    repl.run_forever(interval=0, max_iterations=2)
+    assert events == ['cdc', 'dispatch', 'cdc', 'dispatch']
+
+
+def test_invalid_exchange_node_stops_loop_without_retry(db, monkeypatch):
+    from onecdc.change_reader import InvalidExchangeNode
+
+    repl = _replicator(db)
+    events = []
+
+    def read():
+        events.append('cdc')
+        raise InvalidExchangeNode('wrong exchange node')
+
+    monkeypatch.setattr(repl, 'run_once', read)
+    monkeypatch.setattr(repl, '_dispatch_full_loads', lambda executor: events.append('dispatch'))
+    with pytest.raises(InvalidExchangeNode, match='wrong exchange node'):
+        repl.run_forever(interval=0, max_iterations=2)
+    assert events == ['cdc'] and not repl._keep_node_lease
+

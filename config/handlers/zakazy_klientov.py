@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS "{schema}"."ZakazyKlientov" (
 );
 
 -- Индекс по merged_on нужен не этой витрине, а той, что может строиться поверх неё: её обработчик
--- будет спрашивать «что здесь изменилось». 
+-- будет спрашивать «что здесь изменилось».
 CREATE INDEX IF NOT EXISTS "ix_ZakazyKlientov_merged_on" ON
 	"{schema}"."ZakazyKlientov" USING btree (merged_on);
 

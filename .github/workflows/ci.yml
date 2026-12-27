@@ -40,7 +40,11 @@ jobs:
       - run: uv sync --extra dev --locked
       # Тесты, которым нужна живая 1С, помечены integration и отсеиваются addopts из pyproject.
       # PostgreSQL для тестов с фикстурой db запускается в services выше.
-      - run: uv run pytest -q
+      - name: 1C configuration update (offline replay)
+        run: uv run pytest -q tests/test_configuration_update.py
+        env:
+          ONECDC_TEST_DB_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/onecdc
+      - run: uv run pytest -q --ignore=tests/test_configuration_update.py
         env:
           ONECDC_TEST_DB_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/onecdc
 

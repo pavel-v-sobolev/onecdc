@@ -102,6 +102,37 @@ def test_row_gone_from_1c_is_marked(db, monkeypatch):
     assert after["a"]["merged_on"] == before["a"]["merged_on"]
 
 
+@pytest.mark.parametrize('known_key', [True, False])
+def test_partial_page_protects_old_data_and_continues(db, monkeypatch, known_key):
+    with _replicator(db) as rep:
+        rep.metadata._sync_objects(list(rep.metadata))
+        rep.metadata.require_full_load(CATALOG)
+        rep.writer.save(CATALOG, DataObject(rep.metadata[CATALOG], [
+            _record(Ref_Key=k, Val='old', Date=datetime(2025, 1, 1)) for k in ('a', 'b', 'c')]))
+        monkeypatch.setattr(rep.metadata, 'get_metadata', lambda **kw: None)
+
+        def entry(key, date):
+            ref = f'<d:Ref_Key>{key}</d:Ref_Key>' if key else ''
+            return (f'<entry><category term="StandardODATA.{CATALOG}"/><content><m:properties>'
+                    f'{ref}<d:Val>new</d:Val><d:Date>{date}</d:Date></m:properties></content></entry>')
+
+        pages = iter([entry('b' if known_key else None, 'bad' if known_key else '2026-01-01'),
+                      entry('a', '2026-01-01'), ''])
+        monkeypatch.setattr(DataReader, '_get_within_limit', lambda *a:
+                            f'<feed xmlns:d="d" xmlns:m="m">{next(pages)}</feed>')
+        rep.full_load(CATALOG, batch_size=1, record_completion=True)
+        rows = _rows(db, CATALOG)
+        assert set(rows) == {'a', 'b', 'c'}
+        assert rows['a']['Val'] == 'new'
+        assert rows['b']['Val'] == 'old' and not rows['b']['is_deleted_or_empty']
+        assert rows['c']['is_deleted_or_empty'] is known_key
+        assert not rep.metadata.list_full_load_required()
+        with db.engine.connect() as conn:
+            event = conn.execute(select(rep.onecdc_replicator_log.table)).one()
+        assert event.status == 'completed_with_errors' and event.skipped_entry_count == 1
+        assert event.mark_missing_performed is known_key and event.error_message
+
+
 def test_period_run_marks_only_rows_of_that_period(db, monkeypatch):
     """
     Выгрузка ЗА период читала только своё окно, поэтому и помечать вправе только его.
@@ -342,17 +373,17 @@ def test_a_disabled_marking_says_so(db, monkeypatch, caplog):
 
 def test_a_period_run_says_the_check_was_scoped(db, monkeypatch, caplog):
     """Выгрузка за период помечает только свой период, и низкий счёт объясняется именно этим."""
-    rep = _first_run(db, monkeypatch)
-    # Date впервые придёт в ограниченном прогоне: нужен реестр для заказа всей истории.
-    rep.metadata._sync_objects(list(rep.metadata))
-    _pages(rep, CATALOG, monkeypatch, [[_record(Ref_Key="a", Val="1", Date="2026-05-01")]])
+    with _first_run(db, monkeypatch) as rep:
+        # Date впервые придёт в ограниченном прогоне: нужен реестр для заказа всей истории.
+        rep.metadata._sync_objects(list(rep.metadata))
+        _pages(rep, CATALOG, monkeypatch, [[_record(Ref_Key="a", Val="1", Date="2026-05-01")]])
 
-    with _measured(caplog):
-        rep.full_load(CATALOG, batch_size=10, date_field="Date",
-                      date_from=date(2026, 1, 1), date_to=date(2026, 12, 31))
+        with _measured(caplog):
+            rep.full_load(CATALOG, batch_size=10, date_field="Date",
+                          date_from=date(2026, 1, 1), date_to=date(2026, 12, 31))
 
-    assert 'within the loaded period' in _marking_lines(caplog)[0], _marking_lines(caplog)
-    assert rep.metadata.list_full_load_required() == [CATALOG]
+        assert 'within the loaded period' in _marking_lines(caplog)[0], _marking_lines(caplog)
+        assert rep.metadata.list_full_load_required() == [CATALOG]
 
 
 def test_a_period_run_refuses_to_mark_when_the_scope_cannot_be_built(db, monkeypatch, caplog):

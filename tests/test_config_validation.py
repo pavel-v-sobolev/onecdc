@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 import fake_1c  # соседний модуль в tests/ (pytest добавляет каталог теста в sys.path)
 from onecdc import Replicator
+from onecdc.common_functions import ODataFormatError
 
 GUID = "12345678-1234-1234-1234-123456789abc"
 
@@ -42,6 +43,18 @@ def _make(db, **overrides):
 def test_bad_parameter_rejected(db, overrides, expected):
     with pytest.raises(ValueError, match=expected):
         _make(db, **overrides)
+
+
+def test_bad_node_list_response_is_not_a_configuration_error(db, monkeypatch):
+    from requests import Response
+
+    response = Response()
+    response.status_code = 200
+    response._content = b'{"error": "temporary upstream failure"}'
+    monkeypatch.setattr('onecdc.change_reader.requests.get', lambda *a, **kw: response)
+    with _make(db) as repl:
+        with pytest.raises(ODataFormatError, match='invalid exchange node list'):
+            repl.changes.get_last_received_no()
 
 
 def test_parameters_normalized(db):

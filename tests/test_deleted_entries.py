@@ -7,6 +7,7 @@ from requests import Response
 from sqlalchemy import MetaData, Table, select
 
 from onecdc import Replicator
+from onecdc.common_functions import ODataFormatError
 from onecdc.metadata_reader import MetadataObject
 
 OWNER = 'Document_ConsoForReport'
@@ -44,11 +45,12 @@ def cycle(db, monkeypatch):
     monkeypatch.setattr(repl.changes, 'get_last_received_no', lambda: 510)
     monkeypatch.setattr(repl.changes, 'notify_changes_received', lambda: sent.append(511))
 
-    def run(xml, notify=True):
+    def run(xml, notify=True, *, raw=False):
         response = Response()
         response.status_code = 200
-        response._content = (f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:d="d" xmlns:m="m" '
-                             f'xmlns:at="http://purl.org/atompub/tombstones/1.0">{xml}</feed>').encode()
+        response._content = (xml if raw else
+            f'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:d="d" xmlns:m="m" '
+            f'xmlns:at="http://purl.org/atompub/tombstones/1.0">{xml}</feed>').encode()
         response._content_consumed = True
         monkeypatch.setattr('onecdc.change_reader.requests.post', lambda *a, **kw: response)
         repl.run_once(notify_changes=notify)
@@ -78,6 +80,74 @@ def test_only_deletions_replay_and_empty_feed(cycle):
     assert sent == [511]
 
 
+def test_failed_durable_marker_prevents_ack(cycle, monkeypatch):
+    run, rows, sent, repl = cycle
+    repl._automatic_full_load = True
+    repl.metadata._sync_objects(list(repl.metadata))
+
+    def unavailable(names, message_no):
+        raise RuntimeError('cannot persist CDC marker')
+
+    monkeypatch.setattr(repl.metadata, 'remember_cdc_objects', unavailable)
+    with pytest.raises(RuntimeError, match='cannot persist CDC marker'):
+        run(live(REF))
+    assert not sent and rows(OWNER)[0].Ref_Key == REF
+
+
+def test_tombstone_uses_response_snapshot_for_parts(cycle, monkeypatch):
+    run, rows, sent, repl = cycle
+    original = repl.changes._read_deletions
+
+    def replace_snapshot(refs):
+        repl.metadata.data = {OWNER: repl.metadata[OWNER]}
+        original(refs)
+
+    monkeypatch.setattr(repl.changes, '_read_deletions', replace_snapshot)
+    run(deleted())
+    assert sent == [511] and rows(PART)[0].Ref_Key == REF
+
+
+def test_tombstone_refresh_outage_has_bounded_retries(cycle, monkeypatch, caplog):
+    from onecdc.replicator import PARSE_FAILURE_LIMIT
+
+    run, _, sent, repl = cycle
+
+    def unavailable(**kwargs):
+        raise ConnectionError
+
+    monkeypatch.setattr(repl.metadata, 'get_metadata', unavailable)
+    for _ in range(PARSE_FAILURE_LIMIT - 1):
+        run(deleted(name='Catalog_Unknown'))
+        assert not sent
+    run(deleted(name='Catalog_Unknown'))
+    assert sent == [511] and 'CHANGES LOST' in caplog.text
+
+
+def test_tombstone_refresh_outage_retries_until_recovery(cycle, monkeypatch):
+    run, rows, sent, repl = cycle
+    owner = repl.metadata.pop(OWNER)
+
+    def unavailable(**kwargs):
+        raise ConnectionError
+
+    monkeypatch.setattr(repl.metadata, 'get_metadata', unavailable)
+    run(deleted())
+    assert not sent and OWNER in repl.changes.failed_objects
+    repl.metadata[OWNER] = owner
+    run(deleted())
+    assert sent == [511] and rows(OWNER)[0].is_deleted_or_empty
+    assert OWNER not in repl._parse_failures
+
+
+@pytest.mark.parametrize('ref', ['', str(UUID(int=0))])
+def test_missing_or_empty_owner_ref_is_not_written(cycle, ref):
+    run, rows, sent, repl = cycle
+    invalid = live(ref) if ref else live(REF).replace(f'<d:Ref_Key>{REF}</d:Ref_Key>', '')
+    run(invalid + live(REF))
+    assert not sent and OWNER in repl.changes.failed_objects
+    assert [r.Ref_Key for r in rows(OWNER)] == [REF]
+
+
 def test_mixed_deleted_owner_preserves_attributes_and_marks_only_its_parts(cycle):
     run, rows, sent, repl = cycle
     run(live(REF), notify=False)
@@ -104,26 +174,124 @@ def test_catalog_with_encoded_name_and_alternate_prefix(cycle):
     assert repl.changes.rows_read() == 1 and sent == [511]
 
 
-def test_bad_ref_never_confirms_mixed_package(cycle):
+@pytest.mark.parametrize('invalid', [deleted('invalid'), deleted('-' * 36),
+    '<at:deleted-entry/>', '<x:deleted-entry xmlns:x="urn:unexpected"/>',
+    '<at:deleted-entry ref="http://[broken"/>'])
+@pytest.mark.parametrize('mixed', [True, False])
+def test_bad_tombstone_does_not_block_package(cycle, caplog, invalid, mixed):
+    run, rows, sent, repl = cycle
+    run((live(REF) + deleted(UUID(int=2)) if mixed else '') + invalid)
+    assert sent == [511]
+    assert repl.changes.entries_read == (3 if mixed else 1)
+    if mixed:
+        assert {r.Ref_Key: r.is_deleted_or_empty for r in rows(OWNER)} == {REF: False, UUID(int=2): True}
+    assert 'skipping malformed deleted-entry' in caplog.text
+
+
+def test_malformed_entries_do_not_block_valid_rows(cycle, caplog):
+    run, rows, sent, repl = cycle
+    run('<entry/><entry>bad</entry><entry><category/><category/></entry>' + live(REF))
+    assert sent == [511] and repl.changes.entries_read == 4
+    assert rows(OWNER)[0].Ref_Key == REF
+    assert 'skipped 3 malformed Atom entry' in caplog.text
+
+
+@pytest.mark.parametrize('body', ['<feed>broken', '<feed>not a feed</feed>', '<html/>'])
+def test_unreadable_response_is_not_confirmed(cycle, body):
     run, _, sent, _ = cycle
-    with pytest.raises(ValueError, match='deleted-entry'):
-        run(live(REF) + deleted('invalid'))
+    with pytest.raises(ODataFormatError):
+        run(body, raw=True)
     assert not sent
 
 
-def test_conflicting_entry_and_deletion_are_not_saved_or_confirmed(cycle):
+@pytest.mark.parametrize('method', ['start', 'write_result'])
+def test_journal_failure_does_not_block_writes_or_ack(cycle, monkeypatch, caplog, method):
+    run, rows, sent, repl = cycle
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('journal unavailable')
+
+    monkeypatch.setattr(repl.onecdc_replicator_log, method, fail)
+    run(live(REF))
+    assert sent == [511] and rows(OWNER)[0].Ref_Key == REF and len(rows(PART)) == 2
+    assert 'CDC journal' in caplog.text
+
+
+def test_pending_load_is_retried_after_ack_without_another_entry(cycle, monkeypatch, caplog):
+    run, rows, sent, repl = cycle
+    calls = []
+
+    def queue(names, *, reason, enabled, deferred):
+        assert sent == [511]
+        assert rows(OWNER)[0].Ref_Key == REF
+        calls.append((set(names), reason))
+        if len(calls) == 1:
+            raise RuntimeError('registry unavailable')
+        return set()
+
+    monkeypatch.setattr(repl.metadata, 'request_new_objects', queue)
+    run(live(REF))
+    assert repl._pending_new_objects == {OWNER: 511}
+    run('')
+    assert not repl._pending_new_objects and len(calls) == 2
+    assert calls[0] == calls[1] and calls[0][0] == {OWNER}
+    assert 'Cannot schedule full loads' in caplog.text
+
+
+@pytest.mark.parametrize('bad_metadata', ['missing', 'table_part', 'wrong_key'])
+def test_only_skipped_deletion_is_confirmed(cycle, monkeypatch, caplog, bad_metadata):
+    run, _, sent, repl = cycle
+    name = 'Catalog_Products'
+    refreshed = []
+    monkeypatch.setattr(repl.metadata, 'get_metadata', lambda **kw: refreshed.append(kw))
+    if bad_metadata == 'table_part':
+        name = PART
+    elif bad_metadata == 'wrong_key':
+        repl.metadata[name] = MetadataObject(name, {'Ref_Key': 'Guid'}, {})
+
+    run(deleted(name=name))
+
+    assert sent == [511] and repl.changes.entries_read == 1
+    assert not repl.changes.deletions
+    assert len(refreshed) == (1 if bad_metadata == 'missing' else 0)
+    assert any(r.levelname == 'ERROR' and f'skipping 1 deleted-entry for {name}' in r.message
+               for r in caplog.records)
+
+
+def test_conflict_keeps_live_entry_but_applies_other_deletions(cycle, caplog):
     run, rows, sent, _ = cycle
+    other = UUID(int=2)
+    run(live(other), notify=False)
+
+    run(live(REF) + deleted() + deleted(other))
+
+    assert sent == [511]
+    assert {r.Ref_Key: r.is_deleted_or_empty for r in rows(OWNER)} == {REF: False, other: True}
+    parts = rows(PART)
+    assert len(parts) == 4
+    assert all(r.is_deleted_or_empty == (r.Ref_Key == other) for r in parts)
+    assert any(r.levelname == 'ERROR' and 'conflicting live entry' in r.message
+               and str(REF) in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize('bad_key', ['primary_key', 'object_key'])
+def test_invalid_table_part_key_skips_only_that_part(cycle, monkeypatch, caplog, bad_key):
+    run, rows, sent, repl = cycle
     run(live(REF), notify=False)
-    before = rows(OWNER)
-    before_parts = rows(PART)
+    monkeypatch.setattr(repl.metadata[PART], bad_key, None)
+    good_part = OWNER + '_Other'
+    pk = {'Ref_Key': 'Guid', 'LineNumber': 'Int64'}
+    repl.metadata[good_part] = MetadataObject(good_part, pk.copy(), pk,
+                                              object_key=['Ref_Key'], is_table_part=True)
 
-    with pytest.raises(ValueError, match='Conflicting entry and deleted-entry'):
-        run(live(REF) + deleted())
+    run(deleted())
 
-    assert rows(OWNER) == before
-    assert sorted(rows(PART), key=lambda row: row.LineNumber) == sorted(
-        before_parts, key=lambda row: row.LineNumber)
-    assert not sent
+    assert sent == [511]
+    assert rows(OWNER)[0].is_deleted_or_empty
+    assert len(rows(PART)) == 2 and not any(r.is_deleted_or_empty for r in rows(PART))
+    assert rows(good_part)[0].is_deleted_or_empty
+    assert any(r.levelname == 'ERROR' and PART in r.message and 'invalid table part key' in r.message
+               for r in caplog.records)
 
 
 def test_failed_part_write_never_confirms(cycle, monkeypatch):

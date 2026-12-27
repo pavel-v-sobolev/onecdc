@@ -24,11 +24,11 @@ from sqlalchemy.exc import NoSuchTableError, OperationalError
 
 from onecdc.metadata_reader import SUPPORTED_TYPES, MetadataReader, type_mapping
 from onecdc.common_functions import (DB_NOW_WITH_TIMEZONE, ResponseTooLargeError,
-                                     check_queue_guid, format_bytes, format_duration,
+                                     check_queue_guid, extract_error_text, format_bytes, format_duration,
                                      instance_owner, odata_datetime_value)
 from onecdc.data_reader import (DataReader, SourceTypeError, FULL_LOAD_MESSAGE_NO,
                                 IS_DELETED_OR_EMPTY_FIELD, MAX_RESPONSE_BYTES)
-from onecdc.change_reader import ChangeReader
+from onecdc.change_reader import ChangeReader, InvalidExchangeNode
 from onecdc.full_load_claim import (CLAIM_HEARTBEAT_TTL, HEARTBEAT_FIELD,
                                     OWNER_FIELD, FullLoadClaim)
 from onecdc.name_mapper import NameMapper
@@ -175,6 +175,16 @@ def _is_permanent_error(exc: BaseException) -> bool:
     response = getattr(exc, 'response', None)
     status = getattr(response, 'status_code', None)
     return status in PERMANENT_HTTP_CODES
+
+
+def _database_locked(exc: BaseException) -> bool:
+    """Конфигуратор временно запрещает вход. Размер страницы здесь ни при чём."""
+    response = getattr(exc, 'response', None)
+    if getattr(response, 'status_code', None) != 403:
+        return False
+    description = extract_error_text(response.text)
+    return ('Ошибка разделенного доступа к информационной базе' in description
+            and 'База данных заблокирована:' in description)
 
 
 # Проверка параметров конструктора: ошибка в них иначе всплывает далеко от места, где её
@@ -620,6 +630,10 @@ class _LoadRun:
     processed: set[str] = field(default_factory=set)
     recovery_at: datetime | None = None
     records: int = 0
+    skipped_entries: int = 0
+    incomplete_keys: bool = False
+    marking_performed: bool = False
+    first_error: str | None = None
 
 
 class Replicator:
@@ -684,7 +698,7 @@ class Replicator:
         # иначе оборачиваются ошибкой 1С посреди первого цикла, где уже не видно, что не так.
         self._metadata_refresh_cycles = _check_metadata_refresh_cycles(metadata_refresh_cycles)
         self._cycles_since_metadata_refresh = 0
-        self.engine = _check_db_connection(_check_engine(engine))
+        self.engine = _check_engine(engine)
         self.db_schema = _check_db_schema(db_schema)
         if tracker is not None:
             if not isinstance(tracker, MergeTracker):
@@ -711,6 +725,7 @@ class Replicator:
         _warn_if_credentials_go_in_clear(self._odata_url, self._odata_auth)
         # None → таймаут не задан явно: ридеры подставят DEFAULT_REQUEST_TIMEOUT (metadata_reader).
         self._request_timeout = _check_request_timeout(request_timeout)
+        _check_db_connection(self.engine)
 
         # Компоненты создаются сразу и обращаются к БД. MetadataReader пока остаётся пустым:
         # метаданные подгрузятся лениво при первом run_once. MetadataReader получает engine —
@@ -759,6 +774,8 @@ class Replicator:
             heartbeat_engine=self._lease_engine)
         # {объект: сколько циклов подряд не разбирается} — см. _package_is_blocked.
         self._parse_failures: dict[str, int] = {}
+        self._pending_new_objects: dict[str, int] = {}
+        self._pending_restored = False
         # Потолок размера ответа 1С (см. MAX_RESPONSE_BYTES). None — без ограничения.
         self._max_response_bytes = max_response_bytes
         # Объекты, уже стоящие в очереди фоновых выгрузок этого процесса, и паузы после неудач
@@ -900,19 +917,21 @@ class Replicator:
         if not self.metadata.is_loaded or refresh_due:
             if refresh_due:
                 logger.info('Refreshing 1C metadata after %s CDC cycles', self._cycles_since_metadata_refresh)
-            self.metadata.get_metadata()
-            # Если refresh не удался, оставляем счётчик на границе и повторяем до SelectChanges.
-            self._cycles_since_metadata_refresh = 0
+            try:
+                self.metadata.get_metadata()
+            except Exception as exc:
+                if not self.metadata.is_loaded:
+                    raise
+                _log_failure(exc, 'Scheduled metadata refresh failed; continuing CDC with the last snapshot')
+            else:
+                self._cycles_since_metadata_refresh = 0
+        if self._automatic_full_load and not self._pending_restored and self.metadata.objects_table is not None:
+            self._pending_new_objects.update(self.metadata.pending_cdc_objects())
+            self._pending_restored = True
+            self._require_full_load_for_new_objects()
         # Время пакета считаем от чтения из 1С и до конца всех merge; обновление $metadata отдельно.
         started = time.monotonic()
-        try:
-            self.changes.read_changes()
-        except SourceTypeError:
-            # Ответ уже получен. Даже несовместимый пакет приближает плановый refresh;
-            # не отправляем его ни в DBWriter, ни в механизм пропуска failed_objects.
-            if refresh_cycles:
-                self._cycles_since_metadata_refresh += 1
-            raise
+        self.changes.read_changes()
         # Узел могли перехватить, пока 1С формировала пакет (а он бывает на десятки мегабайт).
         # Бросить работу здесь безопасно: набор перехватившего включает наш — он прочитает
         # то же самое и сохранит сам (см. DESIGN.md «Как 1С отдаёт изменения»). Проверка не ради
@@ -932,7 +951,12 @@ class Replicator:
         # Новые объекты пакета — в очередь на полную выгрузку. Отключается параметром
         # automatic_full_load: тогда репликатор только читает изменения, а выгрузку ставят руками
         # (флаг full_load_is_required) или расписанием.
-        self._require_full_load_for_new_objects()
+        owners = {name for name, batch in (*self.changes.items(), *self.changes.deletions.items())
+                  if not batch.metadata_obj.is_table_part and name not in self._warned_unloaded_objects}
+        if owners and self._automatic_full_load and self.metadata.objects_table is not None:
+            self.metadata.remember_cdc_objects(owners, self.changes.message_no)
+        for name in owners:
+            self._pending_new_objects.setdefault(name, self.changes.message_no)
         
         # Считаем и entry, и deleted-entry, а не только разобранные объекты. Раньше условием
         # было len(self.changes) > 0, и пакет из одних неподдерживаемых классов (константы,
@@ -949,6 +973,7 @@ class Replicator:
                 self._confirm_package()
         else:
             logger.debug("No changes — skipping confirmation")
+        self._require_full_load_for_new_objects()
 
     def _package_is_blocked(self) -> bool:
         """
@@ -977,7 +1002,7 @@ class Replicator:
         # раньше, чем разбор доходит до его табличных частей, поэтому упавший на части владелец
         # числится и там, и там — и сброс по одному лишь присутствию в changes обнулял бы счётчик
         # каждый цикл. Попытки не кончались бы никогда, то есть механизм не работал бы.
-        for object_name in self.changes.keys():
+        for object_name in self.changes.keys() | self.changes.deletions.keys():
             if object_name not in failed:
                 self._parse_failures.pop(object_name, None)
 
@@ -1068,27 +1093,27 @@ class Replicator:
         поступая вложенными в его entry. Отдельная сущность в OData у них есть, но грузить их
         ею незачем и дороже — страница владельца приносит его табличные части целиком.
         """
-        candidates = []
-        for object_full_name in dict.fromkeys([*self.changes, *self.changes.deletions]):
-            metadata_obj = self.metadata.get(object_full_name)
-            if metadata_obj is None:
-                self.metadata.get_metadata()
-                metadata_obj = self.metadata.get(object_full_name)
-                if metadata_obj is None:
-                    raise RuntimeError(f"No metadata object for {object_full_name}")
-
-            if metadata_obj.is_table_part:
+        groups: dict[int, set[str]] = {}
+        for name, message_no in self._pending_new_objects.items():
+            groups.setdefault(message_no, set()).add(name)
+        for message_no, names in groups.items():
+            reason = f'object from SelectChanges package {message_no} has never been fully loaded'
+            deferred: set[str] = set()
+            try:
+                new = self.metadata.request_new_objects(
+                    names, reason=reason, enabled=self._automatic_full_load, deferred=deferred)
+            except Exception as exc:
+                _log_failure(exc, 'Cannot schedule full loads for CDC package %s; will retry', message_no)
                 continue
-
-            if object_full_name in self._warned_unloaded_objects:
-                continue
-            candidates.append(object_full_name)
-        reason = f'object from SelectChanges package {self.changes.message_no} has never been fully loaded'
-        new = self.metadata.request_new_objects(candidates, reason=reason, enabled=self._automatic_full_load)
-        for name in sorted(new):
-            self._log_automatic_full_load(name, reason)
-            if not self._automatic_full_load:
-                self._warned_unloaded_objects.add(name)
+            if deferred:
+                logger.error('Cannot schedule full loads for %s: missing registry entries; will retry',
+                             ', '.join(sorted(deferred)))
+            for name in names - deferred:
+                self._pending_new_objects.pop(name, None)
+            for name in sorted(new):
+                self._log_automatic_full_load(name, reason)
+                if not self._automatic_full_load:
+                    self._warned_unloaded_objects.add(name)
 
 
     def _save_changes(self) -> None:
@@ -1109,16 +1134,28 @@ class Replicator:
         batches = [*self.changes.items(), *self.changes.deletions.items()]
         for object_name, data_object in sorted(batches,
                                                key=lambda kv: save_order_key(kv[0])):
-            log_id = self.onecdc_replicator_log.start(
-                self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES)
+            log_id = None
+            try:
+                log_id = self.onecdc_replicator_log.start(
+                    self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES)
+            except Exception as exc:
+                _log_failure(exc, 'Cannot start CDC journal for %s (package %s)',
+                             object_name, self.changes.message_no)
             try:
                 result = self.writer.save(
                     object_name, data_object,
                     always_touch=self._under_full_load(object_name, claimed))
-                self.onecdc_replicator_log.write_result(log_id, result, finish=True)
             except Exception as exc:
-                self.onecdc_replicator_log.failed(log_id, exc)
+                if log_id is not None:
+                    self.onecdc_replicator_log.failed(log_id, exc)
                 raise
+            if log_id is not None:
+                try:
+                    self.onecdc_replicator_log.write_result(log_id, result, finish=True)
+                except Exception as exc:
+                    _log_failure(exc, 'Cannot finish CDC journal for %s (package %s); data saved',
+                                 object_name, self.changes.message_no)
+                    self.onecdc_replicator_log.failed(log_id, exc)
 
     def _under_full_load(self, object_name: str, claimed: set[str]) -> bool:
         """
@@ -1306,12 +1343,18 @@ class Replicator:
                     elif run.recovery_at is not None:
                         self.metadata.clear_recovery_request(conn, object_name, run.recovery_at,
                                                              self._full_load_claim.owner)
-                    log.write_result(log_id, finish=True, connection=conn)
+                    log.write_result(log_id, finish=True, connection=conn,
+                                     skipped_entries=run.skipped_entries,
+                                     mark_missing_performed=run.marking_performed,
+                                     error_message=run.first_error)
             except Exception as exc:
                 log.failed(log_id, exc, stopped=isinstance(exc, FullLoadStopped))
                 raise
             finally:
                 self._load_run.reset(token)
+            if run.skipped_entries:
+                logger.error('Full load of %s completed_with_errors: %s entries or groups skipped; '
+                             'mark_missing=%s', object_name, run.skipped_entries, run.marking_performed)
             logger.info('Full load of %s finished (%s records, %s rows modified, %s)',
                         object_name, run.records, rows_modified, format_duration(time.monotonic() - started))
             if pending:
@@ -1360,6 +1403,7 @@ class Replicator:
         # Полная выгрузка = базовая версия: ниже любого номера пакета изменений (>=1), и заодно
         # след автора строки для guard'а вставки (см. FULL_LOAD_MESSAGE_NO).
         reader.exchange_message_no = FULL_LOAD_MESSAGE_NO
+        reader.full_load_target = object_name
 
         # Поле, по которому объект можно порезать на периоды, если он окажется глубоким.
         partition_field = self._partition_date_field(object_name, date_field)
@@ -1442,6 +1486,10 @@ class Replicator:
 
             if keys is not None:
                 check_selection(self.metadata.data)
+            if keys is not None and run.incomplete_keys:
+                logger.error('Full load of %s: skipping mark_missing because some keys are unknown',
+                             object_name)
+            elif keys is not None:
                 # Пометка — только здесь, после последней страницы: прогон, упавший на середине,
                 # объявил бы «пропавшим» весь непрочитанный хвост объекта.
                 rows_modified += self._mark_missing_rows(
@@ -1449,6 +1497,7 @@ class Replicator:
                     date_column=(self.name_mapper.map_field_name(date_field, object_name)
                                  if date_field else None),
                     date_from=date_from, date_to=date_to)
+                run.marking_performed = True
         run.records = total
         return rows_modified
 
@@ -1571,7 +1620,13 @@ class Replicator:
                          object_name, selection, skip, page_size, page,
                          format_bytes(reader.last_response_bytes),
                          format_duration(time.monotonic() - request_started))
-            if keys is not None:
+            run = self._load_run.get()
+            if reader.skipped_entries:
+                run.skipped_entries += reader.skipped_entries
+                run.incomplete_keys |= reader.incomplete_keys
+                if run.first_error is None:
+                    run.first_error = next(iter(reader.failed_objects.values()), 'invalid Atom category').split(':')[0]
+            if keys is not None and not run.incomplete_keys:
                 # Ключи страницы — до сохранения: если save упадёт, прогон не закончится и
                 # пометка не выполнится, а лишние ключи в одноразовой таблице никому не мешают.
                 keys.add(self._page_keys(object_name, reader))
@@ -1858,14 +1913,14 @@ class Replicator:
         """Ключи строк одной страницы — только самого объекта: табличные части поступают вложенно и
         помечаются вместе с владельцем (own-or-skip группы), отдельного снимка по ним нет."""
         data_object = reader.get(object_name)
-        if data_object is None or data_object.data_length == 0:
-            return []
-        data = data_object.data
         fields = self.metadata.get(object_name).primary_key
         columns = [(field, self.name_mapper.map_field_name(field, object_name))
                    for field in fields]
-        return [{column: data[field][i] for field, column in columns}
-                for i in range(data_object.data_length)]
+        rows = [{column: key[field] for field, column in columns} for key in reader.protected_keys]
+        if data_object is not None:
+            rows.extend({column: data_object.data[field][i] for field, column in columns}
+                        for i in range(data_object.data_length))
+        return rows
 
     def _mark_missing_rows(self, object_name: str, keys: FullLoadKeys, started_at,
                            log_id: int | None = None,
@@ -2201,14 +2256,10 @@ class Replicator:
         try:
             while not stop.requested:
                 try:
-                    try:
-                        self.run_once()
-                    except SourceTypeError as exc:
-                        # Повторяем с обычным интервалом, чтобы не отодвигать плановый GET.
-                        # Уже назначенные полные выгрузки при этом не блокируются.
-                        logger.warning('CDC package not saved or confirmed: %s', exc)
-                    self._dispatch_full_loads(executor)
+                    self.run_once()
                     delay = interval
+                except InvalidExchangeNode:
+                    raise
                 except Exception as exc:
                     if interval <= 0:
                         _log_failure(exc, "Replication cycle failed, will retry")
@@ -2222,7 +2273,7 @@ class Replicator:
                             exc, "1C response is too large to accept — enable or tighten the "
                             "throttle in 1C so it registers fewer objects per package (see "
                             "README). Retry in %ss", delay)
-                    elif _is_permanent_error(exc):
+                    elif _is_permanent_error(exc) and not _database_locked(exc):
                         delay = max_backoff
                         _log_failure(
                             exc, "Replication cycle failed with a permanent error (check "
@@ -2230,6 +2281,13 @@ class Replicator:
                     else:
                         delay = min(max(delay, interval) * BACKOFF_FACTOR, max_backoff)
                         _log_failure(exc, "Replication cycle failed, retry in %ss", delay)
+                    self._require_full_load_for_new_objects()
+
+                if not stop.requested:
+                    try:
+                        self._dispatch_full_loads(executor)
+                    except Exception as exc:
+                        _log_failure(exc, 'Cannot dispatch background full loads; will retry')
 
                 iterations += 1
                 if max_iterations > 0 and iterations >= max_iterations:
@@ -2248,9 +2306,11 @@ class Replicator:
             # (см. _check_not_stopping), и ждать остаётся одну страницу, а не весь прогон.
             logger.info("Replication loop stopping: cancelling queued full loads and waiting for "
                         "the running ones to reach a page boundary")
-            executor.shutdown(wait=True, cancel_futures=True)
-        self._keep_node_lease = False
-        self.close()
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                self._keep_node_lease = False
+                self.close()
 
     def __enter__(self) -> "Replicator":
         return self
@@ -2334,7 +2394,11 @@ class Replicator:
                              object_full_name, retry_at - now)
                 continue
             self._full_load_queued.add(object_full_name)
-            executor.submit(self._run_full_load, object_full_name)
+            try:
+                executor.submit(self._run_full_load, object_full_name)
+            except Exception as exc:
+                self._full_load_queued.discard(object_full_name)
+                _log_failure(exc, 'Cannot dispatch full load of %s; will retry', object_full_name)
 
     @_load_mode_tag(LOAD_MODE_FULL)
     def _run_full_load(self, object_full_name: str) -> None:

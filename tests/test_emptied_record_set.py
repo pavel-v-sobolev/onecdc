@@ -73,6 +73,46 @@ def _writer(db):
     return DBWriter(db.engine, NameMapper(), schema=db.schema)
 
 
+def test_cdc_does_not_expose_a_partially_parsed_register(monkeypatch):
+    from onecdc.change_reader import ChangeReader
+
+    metadata = MetadataReader('http://fake')
+    metadata[REG] = _META
+    metadata.is_loaded = True
+    monkeypatch.setattr(metadata, 'get_metadata', lambda **kwargs: None)
+    reader = ChangeReader('http://fake', 'Test', REC, metadata)
+    inputs = (
+        _entry(REC, _row(1, 100)) +
+        _entry(REC, _row(1, 200) + _row(2, 'invalid')) +
+        _entry(OTHER, _row(1, 500))
+    )
+    feed = xmltodict.parse(f'<feed xmlns:d="d" xmlns:m="m">{inputs}</feed>',
+                           force_list=('d:element', 'entry'))['feed']
+    reader.read_data_entries(feed['entry'])
+    assert REG in reader.failed_objects and REG not in reader
+
+
+def test_full_load_skips_broken_set_and_saves_other_recorders(db, monkeypatch):
+    from onecdc import Replicator
+    from conftest import TEST_QUEUE_GUID
+
+    with Replicator('http://fake', None, db.engine, exchange_name='Test',
+                    queue_guid=TEST_QUEUE_GUID, db_schema=db.schema) as rep:
+        rep.metadata[REG] = _META
+        rep.metadata.is_loaded = True
+        monkeypatch.setattr(rep.metadata, 'get_metadata', lambda **kw: None)
+        rep.writer.save(REG, _read(_entry(REC, _row(1, 10) + _row(2, 20))))
+        entries = (_entry(REC, _row(1, 42)) + _entry(REC, _row(1, 99) + _row(2, 'invalid'))
+                   + _entry(OTHER, _row(1, 50)))
+        monkeypatch.setattr(DataReader, '_get_within_limit', lambda *a:
+                            f'<feed xmlns:d="d" xmlns:m="m">{entries}</feed>')
+        rep.full_load(REG)
+        rows = _rows(rep.writer)
+        assert rows[REC[:8], 1]['Summa'] == 10 and rows[REC[:8], 2]['Summa'] == 20
+        assert rows[OTHER[:8], 1]['Summa'] == 50
+        assert not any(r['is_deleted_or_empty'] for r in rows.values())
+
+
 def test_resources_are_cleared_when_the_set_is_emptied_alone(db):
     w = _writer(db)
     w.save(REG, _read(_entry(REC, _row(1, 100) + _row(2, 200))))

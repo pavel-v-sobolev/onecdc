@@ -18,7 +18,7 @@ from datetime import timedelta
 
 from dbmerge import mergeResult
 
-from sqlalchemy import (Column, DateTime, Engine, Index, Integer, MetaData, String,
+from sqlalchemy import (Boolean, Column, DateTime, Engine, Index, Integer, MetaData, String,
                         Table, func, insert, inspect, select, text, update, schema, Numeric)
 from sqlalchemy.exc import DatabaseError
 
@@ -389,6 +389,8 @@ def _onecdc_replicator_log_table(metadata: MetaData, schema_name: str | None) ->
         Column("full_load_reason", String),
         Column("status", String),
         Column("error_message", String),
+        Column("skipped_entry_count", Integer),
+        Column("mark_missing_performed", Boolean),
         Column("inserted_row_count", Integer, nullable=True),
         Column("updated_row_count", Integer, nullable=True),
         Column("deleted_row_count", Integer, nullable=True),
@@ -492,7 +494,8 @@ class ReplicatorLog:
             return res.inserted_primary_key[0]
 
     def write_result(self, log_id: int, result: mergeResult | None = None,
-                     finish: bool = False, *, connection=None) -> None:
+                     finish: bool = False, *, connection=None, skipped_entries=None,
+                     mark_missing_performed=None, error_message=None) -> None:
         """
         Один UPDATE строки лога: прибавляет счётчики merge в БД (col = col + n, если задан result)
         и/или проставляет finished_at (при finish=True).
@@ -513,6 +516,11 @@ class ReplicatorLog:
         if finish:
             values['finished_at'] = func.now()
             values['status'] = 'completed'
+            if skipped_entries is not None:
+                values.update(skipped_entry_count=skipped_entries,
+                              mark_missing_performed=mark_missing_performed)
+                if skipped_entries:
+                    values.update(status='completed_with_errors', error_message=error_message)
         if not values:
             return
         with (self.engine.begin() if connection is None else nullcontext(connection)) as conn:

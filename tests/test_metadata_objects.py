@@ -20,6 +20,19 @@ def _row(reader, object_full_name):
         return c.execute(select(t).where(t.c.object_full_name == object_full_name)).mappings().first()
 
 
+def test_missing_registry_entry_does_not_block_other_orders(db, monkeypatch):
+    reader = _reader(db)
+    ready, missing = 'Catalog_A', 'Catalog_B'
+    reader._sync_objects([ready])
+    monkeypatch.setattr(reader, 'get_metadata', lambda: None)
+    deferred = set()
+
+    assert reader.request_new_objects([ready, missing], enabled=True, reason='CDC',
+                                      deferred=deferred) == {ready}
+    assert deferred == {missing}
+    assert reader.list_full_load_required() == [ready]
+
+
 def test_request_timestamp_migration_keeps_pending_flag(db):
     reader = _reader(db)
     name = 'Catalog_A'

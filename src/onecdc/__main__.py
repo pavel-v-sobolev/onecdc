@@ -15,9 +15,13 @@ import os
 
 import requests
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 
-from onecdc.replicator import Replicator
+from onecdc.change_reader import InvalidExchangeNode
+from onecdc.replicator import BACKOFF_FACTOR, DEFAULT_MAX_BACKOFF, Replicator, _log_failure
 from onecdc.db_logs import DEFAULT_LOG_RETENTION_DAYS
+from onecdc.logging_config import _ensure_handler
+from onecdc.stop_signal import StopSignal
 
 
 def _required(name: str) -> str:
@@ -81,6 +85,12 @@ def main() -> None:
     if mode not in ("loop", "once"):
         # Проверяем до соединений с БД и 1С: незачем поднимать пул ради заведомо неверного режима.
         raise SystemExit(f"Unknown ONECDC_MODE={mode!r} (expected 'loop' or 'once')")
+    interval = _number("ONECDC_POLL_INTERVAL", "60") if mode == "loop" else 0
+    log_level = os.environ.get("ONECDC_LOG_LEVEL", "INFO").strip().upper() or "INFO"
+    level = logging.getLevelName(log_level)
+    if not isinstance(level, int):
+        raise SystemExit(f"Unknown ONECDC_LOG_LEVEL={log_level!r} "
+                         "(expected DEBUG/INFO/WARNING/ERROR/CRITICAL)")
 
     # Предел основного пула — pool_size + max_overflow: три соединения для цикла изменений
     # и служебных запросов плюс запас на параллельные полные выгрузки. Соединения не закреплены
@@ -89,11 +99,8 @@ def main() -> None:
     engine = create_engine(_required("ONECDC_DB_URL"), pool_size=3,
                            max_overflow=full_load_workers, pool_pre_ping=True)
 
-    # Параметры присваиваются явно, по одному — как и в config/runner.py: сборка одинаково
-    # читается и здесь, и в пользовательском коде, где значения будут литералами.
-    # Ошибку подключения выводим кратко; подробности формирует _check_db_connection в replicator.
-    try:
-        replicator = Replicator(
+    def build():
+        return Replicator(
             odata_url=odata_url,
             odata_auth=(odata_user, os.environ.get("ONECDC_ODATA_PASSWORD", "")) if odata_user else None,
             exchange_name=_required("ONECDC_EXCHANGE_NAME"),
@@ -110,29 +117,34 @@ def main() -> None:
             # первую загрузку на стороне 1С или назначает её расписанием.
             automatic_full_load=automatic_full_load,
         )
-    except ConnectionError as exc:
-        raise SystemExit(str(exc))
 
-    # Уровень логирования — после конструктора: он вешает обработчик на логгер onecdc
-    # (по умолчанию INFO), а тут переопределяем на заданный (например, DEBUG/WARNING).
-    log_level = os.environ.get("ONECDC_LOG_LEVEL", "INFO").strip().upper() or "INFO"
-    # getLevelName на известное имя отвечает числом, на неизвестное — строкой "Level FOO".
-    # Не getLevelNamesMapping(): он появился только в 3.11, а поддерживаем с 3.10.
-    level = logging.getLevelName(log_level)
-    if not isinstance(level, int):
-        raise SystemExit(f"Unknown ONECDC_LOG_LEVEL={log_level!r} "
-                         "(expected DEBUG/INFO/WARNING/ERROR/CRITICAL)")
+    _ensure_handler()
     logging.getLogger("onecdc").setLevel(level)
-
-    # run_forever недоступную 1С переживает сам (логирует и повторяет с backoff), а run_once
-    # обязан отдать ошибку наружу — здесь она и превращается в строку вместо трейса.
     try:
+        stop = StopSignal() if mode == "loop" else None
+        delay = min(interval, DEFAULT_MAX_BACKOFF)
+        while stop is None or not stop.requested:
+            try:
+                replicator = build()
+                break
+            except (ConnectionError, OperationalError) as exc:
+                if stop is None:
+                    raise
+                _log_failure(exc, 'Cannot initialize PostgreSQL; retry in %ss', delay)
+                stop.wait(delay)
+                delay = min(delay * BACKOFF_FACTOR, DEFAULT_MAX_BACKOFF)
+        else:
+            return
         if mode == "once":
             replicator.run_once()
         else:
-            replicator.run_forever(interval=_number("ONECDC_POLL_INTERVAL", "60"))
+            replicator.run_forever(interval=interval)
+    except (InvalidExchangeNode, ConnectionError) as exc:
+        raise SystemExit(str(exc)) from None
     except requests.RequestException as exc:
         raise SystemExit(f"1C is not available at {odata_url}: {exc}")
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

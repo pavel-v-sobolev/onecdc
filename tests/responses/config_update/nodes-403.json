@@ -1,0 +1,15 @@
+﻿{
+  "#exception": "{http://v8.1c.ru/8.2/virtual-resource-system}Exception",
+  "exception": {
+    "reason": 403,
+    "descr": "HTTP: Forbidden\nОшибка при выполнении запроса GET к ресурсу /odata/standard.odata/ExchangePlan_ДляODATA:",
+    "#inner": "{http://v8.1c.ru/8.1/data/core}Exception",
+    "inner": {
+      "descr": "Ошибка разделенного доступа к информационной базе\nБаза данных заблокирована:\nкомпьютер: TEST, соединение : 0, приложение: Конфигуратор",
+      "inner": {
+        "reason": 1,
+        "descr": "База данных заблокирована:\nкомпьютер: TEST, соединение : 0, приложение: Конфигуратор"
+      }
+    }
+  }
+}

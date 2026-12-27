@@ -108,6 +108,17 @@ def test_a_part_absent_from_metadata_is_still_recognised_by_its_shape():
     assert "Rows" not in reader[OWNER].data
 
 
+@pytest.mark.parametrize('body', ['invalid', '<d:unexpected/>',
+    '<d:element><d:LineNumber>1</d:LineNumber></d:element>'
+    '<d:element><d:LineNumber>bad</d:LineNumber></d:element>'])
+def test_broken_part_is_neither_a_tombstone_nor_a_partial_group(body):
+    reader = _reader()
+    reader.full_load_target = OWNER
+    _read(reader, f'<d:Rows>{body}</d:Rows>')
+    assert OWNER in reader and PART not in reader
+    assert reader.skipped_entries == 1 and not reader.incomplete_keys
+
+
 def test_rows_of_a_non_empty_part_still_arrive(caplog):
     # Проверка, что починка не съела обычный случай.
     reader = _reader()
