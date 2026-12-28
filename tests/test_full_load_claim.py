@@ -105,13 +105,13 @@ def test_dead_process_does_not_block_forever(db):
 
 def test_release_touches_only_own_claim(db):
     # Свой захват мог быть перехвачен по TTL: снимая его, нельзя сбить чужой.
-    first, second = _replicator(db), _replicator(db)
-    first._full_load_claim.claim(OBJECT)
-    _age_the_claim(first, CLAIM_HEARTBEAT_TTL + 60)
-    assert second._full_load_claim.claim(OBJECT)
+    with _replicator(db) as first, _replicator(db) as second:
+        assert first._full_load_claim.claim(OBJECT)
+        _age_the_claim(first, CLAIM_HEARTBEAT_TTL + 60)
+        assert second._full_load_claim.claim(OBJECT)
 
-    first._full_load_claim.release(OBJECT)
-    assert _owner(first) == second._full_load_claim.owner, 'чужой захват остался на месте'
+        first._full_load_claim.release(OBJECT)
+        assert _owner(first) == second._full_load_claim.owner, 'чужой захват остался на месте'
 
 
 def test_heartbeat_keeps_the_claim_alive(db):
