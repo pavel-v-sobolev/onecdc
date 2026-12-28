@@ -22,7 +22,7 @@ from dbmerge import mergeResult, MergeTracker
 from sqlalchemy import Engine, Integer, MetaData, Numeric, Table, and_, exists
 from sqlalchemy.exc import NoSuchTableError, OperationalError
 
-from onecdc.metadata_reader import SUPPORTED_TYPES, MetadataReader, type_mapping
+from onecdc.metadata_reader import SUPPORTED_TYPES, FullLoadRequestError, MetadataReader, type_mapping
 from onecdc.common_functions import (DB_NOW_WITH_TIMEZONE, ResponseTooLargeError,
                                      check_queue_guid, extract_error_text, format_bytes, format_duration,
                                      instance_owner, odata_datetime_value)
@@ -774,8 +774,6 @@ class Replicator:
             heartbeat_engine=self._lease_engine)
         # {объект: сколько циклов подряд не разбирается} — см. _package_is_blocked.
         self._parse_failures: dict[str, int] = {}
-        self._pending_new_objects: dict[str, int] = {}
-        self._pending_restored = False
         # Потолок размера ответа 1С (см. MAX_RESPONSE_BYTES). None — без ограничения.
         self._max_response_bytes = max_response_bytes
         # Объекты, уже стоящие в очереди фоновых выгрузок этого процесса, и паузы после неудач
@@ -864,6 +862,7 @@ class Replicator:
         между итерациями. Метаданные загружаются при необходимости и обновляются по счётчику
         прочитанных циклов этого экземпляра.
 
+        При ошибке назначения выгрузки пишем ERROR и возвращаемся без подтверждения.
         Ошибка сохранения прерывает вызов без подтверждения. Неподдерживаемые классы и объекты,
         исчерпавшие PARSE_FAILURE_LIMIT попыток разбора, могут быть пропущены с CHANGES LOST.
         Пустой пакет не подтверждается.
@@ -883,6 +882,8 @@ class Replicator:
             return
         try:
             self._run_once_claimed(notify_changes)
+        except FullLoadRequestError as exc:
+            logger.error('Cannot schedule full load; skipping CDC cycle without confirmation: %s', exc)
         finally:
             # Внутри run_forever аренда живёт через все циклы: отпускать её каждую минуту значило
             # бы устраивать новую гонку на ровном месте, а читатель мигал бы между процессами.
@@ -920,15 +921,11 @@ class Replicator:
             try:
                 self.metadata.get_metadata()
             except Exception as exc:
-                if not self.metadata.is_loaded:
+                if isinstance(exc, FullLoadRequestError) or not self.metadata.is_loaded:
                     raise
                 _log_failure(exc, 'Scheduled metadata refresh failed; continuing CDC with the last snapshot')
             else:
                 self._cycles_since_metadata_refresh = 0
-        if self._automatic_full_load and not self._pending_restored and self.metadata.objects_table is not None:
-            self._pending_new_objects.update(self.metadata.pending_cdc_objects())
-            self._pending_restored = True
-            self._require_full_load_for_new_objects()
         # Время пакета считаем от чтения из 1С и до конца всех merge; обновление $metadata отдельно.
         started = time.monotonic()
         self.changes.read_changes()
@@ -953,10 +950,8 @@ class Replicator:
         # (флаг full_load_is_required) или расписанием.
         owners = {name for name, batch in (*self.changes.items(), *self.changes.deletions.items())
                   if not batch.metadata_obj.is_table_part and name not in self._warned_unloaded_objects}
-        if owners and self._automatic_full_load and self.metadata.objects_table is not None:
-            self.metadata.remember_cdc_objects(owners, self.changes.message_no)
-        for name in owners:
-            self._pending_new_objects.setdefault(name, self.changes.message_no)
+        if owners and not self._require_full_load_for_new_objects(owners):
+            return
         
         # Считаем и entry, и deleted-entry, а не только разобранные объекты. Раньше условием
         # было len(self.changes) > 0, и пакет из одних неподдерживаемых классов (константы,
@@ -973,7 +968,6 @@ class Replicator:
                 self._confirm_package()
         else:
             logger.debug("No changes — skipping confirmation")
-        self._require_full_load_for_new_objects()
 
     def _package_is_blocked(self) -> bool:
         """
@@ -1084,7 +1078,7 @@ class Replicator:
                 self._queue_guid, self.changes.message_no)
 
 
-    def _require_full_load_for_new_objects(self) -> None:
+    def _require_full_load_for_new_objects(self, names: set[str]) -> bool:
         """
         Объект пришёл в пакете → он в плане обмена. Если ни разу не выгружался целиком, помечаем
         на полную выгрузку (выполнит фоновый поток в run_forever).
@@ -1093,27 +1087,22 @@ class Replicator:
         поступая вложенными в его entry. Отдельная сущность в OData у них есть, но грузить их
         ею незачем и дороже — страница владельца приносит его табличные части целиком.
         """
-        groups: dict[int, set[str]] = {}
-        for name, message_no in self._pending_new_objects.items():
-            groups.setdefault(message_no, set()).add(name)
-        for message_no, names in groups.items():
-            reason = f'object from SelectChanges package {message_no} has never been fully loaded'
-            deferred: set[str] = set()
-            try:
-                new = self.metadata.request_new_objects(
-                    names, reason=reason, enabled=self._automatic_full_load, deferred=deferred)
-            except Exception as exc:
-                _log_failure(exc, 'Cannot schedule full loads for CDC package %s; will retry', message_no)
-                continue
-            if deferred:
-                logger.error('Cannot schedule full loads for %s: missing registry entries; will retry',
-                             ', '.join(sorted(deferred)))
-            for name in names - deferred:
-                self._pending_new_objects.pop(name, None)
-            for name in sorted(new):
-                self._log_automatic_full_load(name, reason)
-                if not self._automatic_full_load:
-                    self._warned_unloaded_objects.add(name)
+        message_no = self.changes.message_no
+        reason = f'object from SelectChanges package {message_no} has never been fully loaded'
+        try:
+            new = self.metadata.request_new_objects(names, reason=reason, enabled=self._automatic_full_load)
+        except Exception as exc:
+            if not self._automatic_full_load:
+                logger.error('Cannot check unloaded objects for CDC package %s: %s', message_no, exc)
+                return True  # Только предупреждение, заказ не требуется.
+            logger.error('Cannot schedule full loads for CDC package %s; skipping confirmation: %s',
+                         message_no, exc)
+            return False
+        for name in sorted(new):
+            self._log_automatic_full_load(name, reason)
+            if not self._automatic_full_load:
+                self._warned_unloaded_objects.add(name)
+        return True
 
 
     def _save_changes(self) -> None:
@@ -1814,7 +1803,11 @@ class Replicator:
         """Назначить повторную выгрузку после изменения схемы или предупредить об её отсутствии."""
         object_name = self.metadata.owner_of(object_name) or object_name
         if self._automatic_full_load:
-            self.metadata.require_full_load(object_name, reason=reason)
+            try:
+                self.metadata.require_full_load(object_name, reason=reason)
+            except Exception as exc:
+                # Остановить DDL и не принять сбой записи за недоступность $metadata.
+                raise FullLoadRequestError(f'{object_name}: {exc}') from exc
         self._log_automatic_full_load(object_name, reason)
 
     def _queue_metadata_type_changes(self, snapshot, changes) -> None:
@@ -1830,9 +1823,7 @@ class Replicator:
             by_owner.setdefault(owner or name, []).append(f'{name}: {detail}')
         for owner, reasons in by_owner.items():
             reason = 'field types changed in $metadata: ' + '; '.join(reasons)
-            if self._automatic_full_load:
-                self.metadata.require_full_load(owner, reason=reason)
-            self._log_automatic_full_load(owner, reason)
+            self._request_full_load(owner, reason)
 
     def _log_automatic_full_load(self, object_name: str, reason: str) -> None:
         if self._automatic_full_load:
@@ -2281,7 +2272,6 @@ class Replicator:
                     else:
                         delay = min(max(delay, interval) * BACKOFF_FACTOR, max_backoff)
                         _log_failure(exc, "Replication cycle failed, retry in %ss", delay)
-                    self._require_full_load_for_new_objects()
 
                 if not stop.requested:
                     try:

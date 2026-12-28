@@ -80,18 +80,23 @@ def test_only_deletions_replay_and_empty_feed(cycle):
     assert sent == [511]
 
 
-def test_failed_durable_marker_prevents_ack(cycle, monkeypatch):
+def test_failed_order_prevents_ack_until_replay(cycle, monkeypatch, caplog):
     run, rows, sent, repl = cycle
     repl._automatic_full_load = True
     repl.metadata._sync_objects(list(repl.metadata))
 
-    def unavailable(names, message_no):
-        raise RuntimeError('cannot persist CDC marker')
+    def unavailable(*args, **kwargs):
+        raise RuntimeError('registry unavailable')
 
-    monkeypatch.setattr(repl.metadata, 'remember_cdc_objects', unavailable)
-    with pytest.raises(RuntimeError, match='cannot persist CDC marker'):
+    with monkeypatch.context() as mp:
+        mp.setattr(repl.metadata, 'request_new_objects', unavailable)
         run(live(REF))
     assert not sent and rows(OWNER)[0].Ref_Key == REF
+    assert any(r.levelname == 'ERROR' and '511' in r.message and 'registry unavailable' in r.message
+               for r in caplog.records)
+    run(live(REF))
+    assert sent == [511] and len(rows(OWNER)) == 1
+    assert repl.metadata.list_full_load_required() == [OWNER]
 
 
 def test_tombstone_uses_response_snapshot_for_parts(cycle, monkeypatch):
@@ -217,25 +222,13 @@ def test_journal_failure_does_not_block_writes_or_ack(cycle, monkeypatch, caplog
     assert 'CDC journal' in caplog.text
 
 
-def test_pending_load_is_retried_after_ack_without_another_entry(cycle, monkeypatch, caplog):
-    run, rows, sent, repl = cycle
-    calls = []
-
-    def queue(names, *, reason, enabled, deferred):
-        assert sent == [511]
-        assert rows(OWNER)[0].Ref_Key == REF
-        calls.append((set(names), reason))
-        if len(calls) == 1:
-            raise RuntimeError('registry unavailable')
-        return set()
-
-    monkeypatch.setattr(repl.metadata, 'request_new_objects', queue)
-    run(live(REF))
-    assert repl._pending_new_objects == {OWNER: 511}
-    run('')
-    assert not repl._pending_new_objects and len(calls) == 2
-    assert calls[0] == calls[1] and calls[0][0] == {OWNER}
-    assert 'Cannot schedule full loads' in caplog.text
+def test_missing_registry_entry_blocks_ack(cycle, monkeypatch, caplog):
+    run, _, sent, repl = cycle
+    repl._automatic_full_load = True
+    repl.metadata._sync_objects([PART])
+    monkeypatch.setattr(repl.metadata, 'get_metadata', lambda: None)
+    run(deleted())
+    assert not sent and 'Missing registry entries' in caplog.text
 
 
 @pytest.mark.parametrize('bad_metadata', ['missing', 'table_part', 'wrong_key'])

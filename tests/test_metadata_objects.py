@@ -5,7 +5,7 @@
 Без живой 1С, но с локальным PostgreSQL (см. conftest.py).
 """
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, inspect, select, text, update
 
 from onecdc.metadata_reader import MetadataReader
 
@@ -31,6 +31,29 @@ def test_missing_registry_entry_does_not_block_other_orders(db, monkeypatch):
                                       deferred=deferred) == {ready}
     assert deferred == {missing}
     assert reader.list_full_load_required() == [ready]
+
+
+def test_migrate_pending_cdc_orders_once(db):
+    names = ['Catalog_A', 'Catalog_B', 'Catalog_C', 'Catalog_D']
+    reader = _reader(db)
+    reader._sync_objects(names)
+    reader.require_full_load(names[1], reason='manual')
+    reader.mark_full_loaded(names[2])
+    table = f'"{db.schema}".onecdc_metadata_objects'
+    with db.engine.begin() as conn:
+        conn.execute(text(f'ALTER TABLE {table} ADD COLUMN pending_cdc_message integer'))
+        conn.execute(text(f"UPDATE {table} SET pending_cdc_message = 17 WHERE object_full_name <> 'Catalog_D'"))
+    reader = _reader(db)
+    reader._sync_objects(names)
+    assert 'pending_cdc_message' not in reader.objects_table.c
+    assert 'pending_cdc_message' not in {c['name'] for c in inspect(db.engine).get_columns(
+        'onecdc_metadata_objects', schema=db.schema)}
+    order = _row(reader, names[0])
+    assert order['full_load_requested_at'] and '17' in order['full_load_request_reason']
+    assert _row(reader, names[1])['full_load_request_reason'] == 'manual'
+    reader._sync_objects(names)
+    assert set(reader.list_full_load_required()) == set(names[:2])
+    assert _row(reader, names[0])['full_load_requested_at'] == order['full_load_requested_at']
 
 
 def test_request_timestamp_migration_keeps_pending_flag(db):

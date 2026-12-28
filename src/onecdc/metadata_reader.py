@@ -16,7 +16,7 @@ from datetime import datetime
 
 import xmltodict
 from sqlalchemy import (String, Uuid, BigInteger, Integer, SmallInteger, Numeric, Boolean, DateTime,
-                        Float, JSON, Engine, case, func, select, update)
+                        Float, JSON, Engine, MetaData, Table, case, func, inspect, select, update)
 from sqlalchemy.dialects.postgresql import JSONB
 from dbmerge import dbmerge
 
@@ -26,6 +26,10 @@ from onecdc.common_functions import (format_bytes, odata_auth_header,
 from onecdc.logging_config import get_logger, load_mode, LOAD_MODE_METADATA
 
 logger = get_logger(__name__)
+
+
+class FullLoadRequestError(RuntimeError):
+    """Не удалось сохранить заказ при изменении схемы. Нельзя продолжать CDC."""
 
 # Таймауты HTTP-запросов к 1С по умолчанию: (connect, read) в секундах. requests с timeout=None
 # висит бесконечно при недоступном сервере.
@@ -630,7 +634,6 @@ class MetadataReader(UserDict):
                 'fields_en': [mapper.map_field_name(f, object_full_name) for f in field_names],
                 # эти значения устанавливаются только при insert, из update они исключены
                 'full_load_is_required': False, 'last_full_load_dt': None,
-                'pending_cdc_message': None,
                 'full_load_requested_at': None,
                 'full_load_request_reason': None, 'last_full_load_reason': None,
                 'last_full_load_rows_modified': None, 'last_full_load_minutes': None,
@@ -664,7 +667,6 @@ class MetadataReader(UserDict):
                                  'fields': json_type,
                                  'fields_en': json_type,
                                  'full_load_is_required': Boolean(),
-                                 'pending_cdc_message': Integer(),
                                  'full_load_requested_at': DateTime(timezone=True),
                                  'full_load_request_reason': String(),
                                  'last_full_load_reason': String(),
@@ -679,7 +681,6 @@ class MetadataReader(UserDict):
                                  'merged_on': DateTime(timezone=True)
                                  },
                      skip_update_fields=['full_load_is_required', 'last_full_load_dt',
-                                         'pending_cdc_message',
                                          'full_load_requested_at',
                                          'full_load_request_reason', 'last_full_load_reason',
                                          'last_full_load_rows_modified',
@@ -687,9 +688,42 @@ class MetadataReader(UserDict):
                                          'full_load_owner',
                                          'full_load_heartbeat_at']) as merge:
             result = merge.exec()
-            self.objects_table = merge.table   # Table-описание созданной/существующей таблицы
+            table = merge.table
+        self.objects_table = self._migrate_metadata_schema(table)
         if result is not None and result.deleted_row_count:
             self._warn_about_absent(result.deleted_row_count)
+
+    def _migrate_metadata_schema(self, table: Table) -> Table:
+        """Применяет изменения схемы метаданных, которые не выполняет dbmerge.
+
+        Каждый шаг проверяет свою применимость и возвращает актуальное описание таблицы.
+        """
+        if self.objects_table is None or 'pending_cdc_message' in table.c:
+            table = self._migrate_pending_cdc_message(table)
+        return table
+
+    def _migrate_pending_cdc_message(self, table: Table) -> Table:
+        """Перенос отметок 2.4.0 и удаление колонки — одна транзакция."""
+        with self.engine.begin() as conn:
+            columns = inspect(conn).get_columns(table.name, schema=table.schema)
+            if not any(c['name'] == 'pending_cdc_message' for c in columns):
+                if 'pending_cdc_message' in table.c:
+                    return Table(table.name, MetaData(), schema=table.schema, autoload_with=conn)
+                return table
+            name = conn.dialect.identifier_preparer.format_table(table)
+            # Другой репликатор мог закончить миграцию, пока мы ждали блокировку.
+            conn.exec_driver_sql(f'LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE')
+            legacy = Table(table.name, MetaData(), schema=table.schema, autoload_with=conn)
+            if 'pending_cdc_message' in legacy.c:
+                c = legacy.c
+                conn.execute(update(legacy).where(
+                    c.pending_cdc_message.is_not(None), c.last_full_load_dt.is_(None),
+                    c.full_load_is_required.is_not(True)).values(
+                        full_load_is_required=True, full_load_requested_at=func.clock_timestamp(),
+                        full_load_request_reason=func.concat('object from SelectChanges package ',
+                            c.pending_cdc_message, ' has never been fully loaded')))
+                conn.exec_driver_sql(f'ALTER TABLE {name} DROP COLUMN IF EXISTS pending_cdc_message')
+            return Table(table.name, MetaData(), schema=table.schema, autoload_with=conn)
 
     def _warn_about_absent(self, marked: int) -> None:
         """
@@ -725,23 +759,6 @@ class MetadataReader(UserDict):
         об объекте без полной выгрузки и без уже существующего заказа.
         """
         return bool(self.request_new_objects([object_full_name], enabled=enabled, reason=reason))
-
-    def remember_cdc_objects(self, names, message_no: int) -> None:
-        """До ACK сохраняем первое появление. Сам заказ можно повторить после ACK."""
-        t = self.objects_table
-        with self.engine.begin() as conn:
-            present = set(conn.scalars(select(t.c.object_full_name).where(t.c.object_full_name.in_(names))))
-            if missing := set(names) - present:
-                raise RuntimeError(f'Missing registry entries before CDC confirmation: {sorted(missing)}')
-            conn.execute(update(t).where(t.c.object_full_name.in_(names),
-                t.c.last_full_load_dt.is_(None), t.c.full_load_is_required.is_not(True),
-                t.c.pending_cdc_message.is_(None)).values(pending_cdc_message=message_no))
-
-    def pending_cdc_objects(self) -> dict[str, int]:
-        t = self.objects_table
-        with self.engine.connect() as conn:
-            return dict(conn.execute(select(t.c.object_full_name, t.c.pending_cdc_message).where(
-                t.c.pending_cdc_message.is_not(None))).all())
 
     def request_new_objects(self, names, *, enabled: bool, reason: str,
                             deferred: set[str] | None = None) -> set[str]:
@@ -779,7 +796,7 @@ class MetadataReader(UserDict):
         with self.engine.begin() as conn:
             return set(conn.scalars(update(t).where(t.c.object_full_name.in_(new),
                 t.c.last_full_load_dt.is_(None), t.c.full_load_is_required.is_not(True)).values(
-                full_load_is_required=True, full_load_request_reason=reason, pending_cdc_message=None,
+                full_load_is_required=True, full_load_request_reason=reason,
                 full_load_requested_at=func.clock_timestamp()).returning(t.c.object_full_name)))
 
     def require_full_load(self, object_full_name: str, *, reason: str = 'Manual request',
@@ -811,7 +828,7 @@ class MetadataReader(UserDict):
                     else:
                         reason = previous
             return conn.execute(update(table).where(where).values(
-                full_load_is_required=True, full_load_request_reason=reason, pending_cdc_message=None,
+                full_load_is_required=True, full_load_request_reason=reason,
                 full_load_requested_at=func.clock_timestamp()).returning(
                     table.c.full_load_requested_at)).scalar_one()
 
@@ -918,7 +935,6 @@ class MetadataReader(UserDict):
         with (self.engine.begin() if connection is None else nullcontext(connection)) as conn:
             return conn.execute(update(table).where(where)
                          .values(last_full_load_dt=func.now(), full_load_is_required=pending,
-                                 pending_cdc_message=None,
                                  last_full_load_reason=reason, full_load_request_reason=pending_reason,
                                  full_load_requested_at=requested_at,
                                  last_full_load_rows_modified=rows_modified,

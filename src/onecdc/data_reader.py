@@ -18,7 +18,7 @@ from urllib.parse import quote
 import uuid
 
 from onecdc.metadata_reader import (COMPOSITE_GUID_SUFFIX, ENTITY_TYPES, REGISTER_TYPES,
-                                    SUPPORTED_TYPES, MetadataReader, resolve_timeout, type_mapping)
+                                    SUPPORTED_TYPES, FullLoadRequestError, MetadataReader, resolve_timeout, type_mapping)
 from onecdc.common_functions import (format_bytes, odata_auth_header,
                                      odata_datetime_value, read_within_limit,
                                      parse_object_full_name, parse_odata, raise_for_status)
@@ -509,7 +509,7 @@ class DataReader(UserDict):
                     try:
                         self.metadata.get_metadata(if_snapshot=snapshot)
                     except Exception as exc:
-                        if not self._is_cdc or not self.metadata.is_loaded:
+                        if isinstance(exc, FullLoadRequestError) or not self._is_cdc or not self.metadata.is_loaded:
                             raise
                         self._refresh_failed = True
                         logger.error('Cannot refresh metadata for CDC message %s (%s); '

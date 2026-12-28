@@ -57,7 +57,7 @@ def test_new_field_after_failed_refresh_is_retried_without_periodic_poll(db, mon
 
 
 @pytest.mark.parametrize('crash', [True, False])
-def test_once_recovers_unassigned_object_after_restart(db, monkeypatch, crash):
+def test_once_queues_before_ack_and_survives_restart(db, monkeypatch, crash):
     def fetch():
         return {OWNER: _schema('String'), 'Catalog_Other': _schema('String', 'Catalog_Other')}
 
@@ -68,25 +68,21 @@ def test_once_recovers_unassigned_object_after_restart(db, monkeypatch, crash):
             rep.changes.read_data_entries([_entry('saved')])
 
         def confirm():
-            assert rep.metadata.pending_cdc_objects() == {OWNER: 17}
+            assert rep.metadata.list_full_load_required() == [OWNER]
             sent.append(17)
             if crash:
                 raise SystemExit
-
-        def unavailable(*args, **kwargs):
-            raise RuntimeError('queue unavailable')
 
         sent = []
         monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', fetch)
         monkeypatch.setattr(rep.changes, 'read_changes', read)
         monkeypatch.setattr(rep.changes, 'notify_changes_received', confirm)
-        monkeypatch.setattr(rep.metadata, 'request_new_objects', unavailable)
         if crash:
             with pytest.raises(SystemExit):
                 rep.run_once()
         else:
             rep.run_once()
-        assert sent == [17] and not rep.metadata.list_full_load_required()
+        assert sent == [17] and rep.metadata.list_full_load_required() == [OWNER]
 
     with _rep(db) as restarted:
         monkeypatch.setattr(restarted.metadata, '_fetch_and_parse_metadata', fetch)
@@ -94,7 +90,6 @@ def test_once_recovers_unassigned_object_after_restart(db, monkeypatch, crash):
         restarted.changes.entries_read = 0
         restarted.run_once()
         assert restarted.metadata.list_full_load_required() == [OWNER]
-        assert not restarted.metadata.pending_cdc_objects()
 
 
 @pytest.mark.parametrize('options, interval', [({}, 30), ({'metadata_refresh_cycles': 2}, 2),
@@ -137,6 +132,36 @@ def test_refresh_orders_history_for_owner_without_cdc_rows(db, monkeypatch, enab
                 reason = conn.execute(select(table.c.full_load_request_reason).where(
                     table.c.object_full_name == OWNER)).scalar_one()
             assert f'{PART}: Value (String -> Double)' in reason
+
+
+@pytest.mark.parametrize('scheduled', [True, False])
+def test_type_order_failure_skips_cycle_without_ack(db, monkeypatch, caplog, scheduled):
+    with _rep(db, metadata_refresh_cycles=1) as rep:
+        events = []
+
+        def read():
+            events.append('poll')
+            rep.changes.message_no = rep.changes.entries_read = 1
+            rep.changes.read_data_entries([_entry('12.5')])
+
+        def fail(*args, **kwargs):
+            raise RuntimeError('registry unavailable')
+
+        monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', lambda: {OWNER: _schema('Int64')})
+        rep.metadata.get_metadata()
+        rep._cycles_since_metadata_refresh = int(scheduled)
+        monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', lambda: {OWNER: _schema('Double')})
+        monkeypatch.setattr(rep.changes, 'read_changes', read)
+        monkeypatch.setattr(rep, '_save_changes', lambda: events.append('save'))
+        monkeypatch.setattr(rep, '_confirm_package', lambda: events.append('confirm'))
+        with monkeypatch.context() as mp:
+            mp.setattr(rep.metadata, 'require_full_load', fail)
+            rep.run_once()
+        assert events == ([] if scheduled else ['poll'])
+        assert any(r.levelname == 'ERROR' and 'registry unavailable' in r.message for r in caplog.records)
+        rep.run_once()
+        assert events[-3:] == ['poll', 'save', 'confirm']
+        assert rep.metadata.list_full_load_required() == [OWNER]
 
 
 def test_conversion_error_triggers_refresh_before_skipping(db, monkeypatch):
