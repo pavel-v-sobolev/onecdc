@@ -519,15 +519,17 @@ def test_runner_stops_workers_and_restores_signals_on_failure(db, monkeypatch):
     namespace = runpy.run_path(str(config / 'runner_marts.py'))
     # main's globals are distinct from the dict returned by run_path.
     globals_ = namespace['main'].__globals__
-    monkeypatch.setitem(globals_, 'DB_URL', db.engine.url)
-    monkeypatch.setitem(globals_, 'DB_SCHEMA', db.schema)
+    from handlers import ZakazyKlientov, ZakazyKlientovGrouped
+    monkeypatch.setitem(globals_, 'POSTGRES_MARTS', [ZakazyKlientov, ZakazyKlientovGrouped])
+    monkeypatch.setenv('ONECDC_DB_URL', db.engine.url.render_as_string(hide_password=False))
+    monkeypatch.setenv('ONECDC_DB_SCHEMA', db.schema)
     stopped = threading.Event()
 
     def fail(*args, **kwargs):
         raise RuntimeError('worker startup')
 
-    monkeypatch.setattr(globals_['ZakazyKlientov'], 'run_forever', fail)
-    monkeypatch.setattr(globals_['ZakazyKlientovGrouped'], 'run_forever',
+    monkeypatch.setattr(ZakazyKlientov, 'run_forever', fail)
+    monkeypatch.setattr(ZakazyKlientovGrouped, 'run_forever',
                         lambda *args, **kwargs: stopped.wait(timeout=5))
     monkeypatch.setitem(globals_, 'request_stop', lambda *args: stopped.set())
     previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}

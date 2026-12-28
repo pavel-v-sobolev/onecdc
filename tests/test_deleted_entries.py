@@ -68,6 +68,7 @@ def cycle(db, monkeypatch):
 
 def test_only_deletions_replay_and_empty_feed(cycle):
     run, rows, sent, repl = cycle
+    repl.metadata._sync_objects(list(repl.metadata))
     xml = ''.join(deleted(UUID(int=n)) for n in range(1, 6))
     run(xml, notify=False)
     assert not sent
@@ -78,6 +79,9 @@ def test_only_deletions_replay_and_empty_feed(cycle):
     run('')
     assert not repl.changes.deletions and repl.changes.entries_read == 0
     assert sent == [511]
+    t = repl.metadata.objects_table
+    with repl.engine.connect() as conn:
+        assert conn.scalars(select(t.c.object_full_name).where(t.c.received_via_cdc)).all() == [OWNER]
 
 
 def test_failed_order_prevents_ack_until_replay(cycle, monkeypatch, caplog):

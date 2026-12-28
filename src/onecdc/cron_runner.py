@@ -45,7 +45,7 @@ class FullLoadCron:
         batch_size: Максимальное число записей на странице полной выгрузки.
         full_history_on_first_run: Если задана граница, но в реестре нет отметки полной
             выгрузки, первый прогон читает всю историю и после успеха отмечает объект
-            выгруженным. Прогоны без границ и обычные последующие прогоны отметку не меняют.
+            выгруженным. Прогоны за ограниченный период отметку не меняют.
     """
 
     def __init__(self, replicator, table_name: str, *, cron: str,
@@ -156,7 +156,7 @@ class FullLoadCron:
                 object_name, batch_size=self.batch_size, date_field=date_field,
                 date_from=date_from, date_to=date_to, skip_if_busy=False,
                 reason=f'cron schedule {self.cron!r}' + (' (initial history)' if first_run else ''),
-                record_completion=first_run, _source='cron')
+                _source='cron')
         except FullLoadBusy:
             logger.warning("Full load of %s is already running, skipping this run",
                            self.table_name)

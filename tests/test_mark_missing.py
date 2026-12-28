@@ -120,7 +120,7 @@ def test_partial_page_protects_old_data_and_continues(db, monkeypatch, known_key
                       entry('a', '2026-01-01'), ''])
         monkeypatch.setattr(DataReader, '_get_within_limit', lambda *a:
                             f'<feed xmlns:d="d" xmlns:m="m">{next(pages)}</feed>')
-        rep.full_load(CATALOG, batch_size=1, record_completion=True)
+        rep.full_load(CATALOG, batch_size=1)
         rows = _rows(db, CATALOG)
         assert set(rows) == {'a', 'b', 'c'}
         assert rows['a']['Val'] == 'new'

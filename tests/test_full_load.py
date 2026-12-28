@@ -442,8 +442,7 @@ def test_new_column_in_partial_or_later_page(db, monkeypatch, bounds):
             return 1
 
         monkeypatch.setattr(DataReader, 'read_object', read)
-        rep.full_load(name, batch_size=1, date_field='Date', mark_missing=False,
-                      record_completion=not bounds, **bounds)
+        rep.full_load(name, batch_size=1, date_field='Date', mark_missing=False, **bounds)
         result = _flag_row(rep, name)
         assert result.full_load_is_required
         assert 'Extra' in result.full_load_request_reason
@@ -514,10 +513,25 @@ def test_direct_full_load_first_page_recovery(db, monkeypatch, outcome):
         else:
             rep.full_load(name, batch_size=1, mark_missing=False)
         state = _flag_row(rep, name)
-        assert state.last_full_load_dt is None
+        assert (state.last_full_load_dt is None) == (outcome == 'failure')
         assert state.full_load_is_required == (outcome != 'success')
         if outcome == 'new_order':
             assert 'independent order' in state.full_load_request_reason
+
+
+@pytest.mark.parametrize('bounds', [{}, {'date_from': '2025-01-01'}, {'date_to': '2025-01-31'},
+                                    {'date_from': '2025-01-01', 'date_to': '2025-01-31'}])
+def test_direct_completion_depends_on_date_bounds(db, monkeypatch, bounds):
+    with _replicator(db) as rep:
+        name = 'Catalog_X'
+        rep.metadata._sync_objects([name])
+        rep.metadata.require_full_load(name, reason='old order')
+        monkeypatch.setattr(rep, '_load_object', lambda *args, **kwargs: 7)
+        rep.full_load(name, date_field='Date', **bounds)
+        row = _flag_row(rep, name)
+        assert row.full_load_is_required == bool(bounds)
+        assert (row.last_full_load_dt is None) == bool(bounds)
+        assert row.last_full_load_rows_modified == (None if bounds else 7)
 
 
 def test_completion_rolls_back_when_log_cannot_finish(db, monkeypatch, caplog):
@@ -534,7 +548,7 @@ def test_completion_rolls_back_when_log_cannot_finish(db, monkeypatch, caplog):
         log = rep.onecdc_replicator_log
         monkeypatch.setattr(log, 'write_result', fail)
         with pytest.raises(RuntimeError, match='secret error detail'):
-            rep.full_load(name, record_completion=True, reason='manual reconciliation')
+            rep.full_load(name, reason='manual reconciliation')
         row = _flag_row(rep, name)
         assert row.last_full_load_dt is None and row.full_load_request_reason == 'old order'
         assert 'started: source=direct, reason=manual reconciliation' in caplog.text

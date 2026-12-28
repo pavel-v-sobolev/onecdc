@@ -110,6 +110,10 @@ def test_automatic_full_load_off_orders_nothing(fake_server, db, caplog):
 
     assert _row_count(db) >= 1, 'изменения сохраняются как обычно'
     assert _full_load_required(repl) == []
+    t = repl.metadata.objects_table
+    with db.engine.connect() as conn:
+        seen = set(conn.scalars(select(t.c.object_full_name).where(t.c.received_via_cdc)))
+    assert seen == {name for name, obj in repl.changes.items() if not obj.metadata_obj.is_table_part}
     assert any(r.levelname == 'WARNING' and
                'not queued (automatic_full_load=False): object from SelectChanges package' in r.message
                for r in caplog.records)

@@ -145,6 +145,15 @@ def test_first_run_is_recorded_so_it_happens_once(db):
     assert marked and marked[0][0] == OBJECT_1C, 'и он отмечен как полная выгрузка'
 
 
+def test_cron_without_bounds_records_completion(db):
+    with _replicator(db, []) as rep:
+        table = rep.metadata.objects_table
+        FullLoadCron(rep, TABLE, cron="0 3 * * *").run_once()
+        with db.engine.connect() as conn:
+            assert conn.scalar(table.select().with_only_columns(table.c.last_full_load_dt).where(
+                table.c.object_full_name == OBJECT_1C)) is not None
+
+
 def test_period_run_does_not_claim_to_be_a_full_load(db):
     # Обычный прогон за период объект целиком не читал: объявив его выгруженным, он отменил бы
     # фоновую выгрузку, которая базу ещё не собрала.

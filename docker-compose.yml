@@ -53,10 +53,14 @@ services:
       ONECDC_LOG_RETENTION_DAYS: "30"
       # Путь к своему runner.py, если он назван иначе (по умолчанию /config/runner.py).
       # ONECDC_RUNNER: "/config/runner_cron.py"
+      # Только для витрин из CLICKHOUSE_MARTS в config/runner_marts.py.
+      # Задайте ONECDC_CLICKHOUSE_URL в .env (clickhousedb://user:pass@host:8123/marts).
+      # ONECDC_CLICKHOUSE_URL: "${ONECDC_CLICKHOUSE_URL}"
+      # ONECDC_CLICKHOUSE_SOURCE_DATABASE: "onecdc_pg"
       # Часовой пояс: расписания FullLoadCron считаются в локальном времени, а в контейнере это UTC.
       TZ: "Europe/Moscow"
 
-    # Свой конфиг: runner.py + handlers/. Шаблон достаётся из самого образа:
+    # Свой конфиг: runner.py + runner_marts.py + handlers/. Шаблон достаётся из самого образа:
     #   docker run --rm sobolevp/onecdc:latest tar c -C /opt/onecdc config | tar x
     # Тома нет — контейнер работает по переменным выше, без обработчиков и расписаний.
     # ro: конфиг читается и не должен меняться изнутри контейнера.

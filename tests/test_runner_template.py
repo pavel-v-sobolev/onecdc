@@ -1,14 +1,9 @@
-"""
-Шаблон config/runner.py — его копируют и правят, поэтому его отказы становятся отказами у всех.
-
-Главный из них молчаливый: раскомментировать обработчики и забыть про max_workers. Единственный
-поток пула навсегда занят репликатором, задания обработчиков лежат в очереди, витрины не
-обновляются — и ни одной ошибки в логе. Поэтому числа здесь не пишут руками, а считают от списков,
-и проверяется именно это (CDC-34).
-"""
+"""Проверяем пользовательские шаблоны, включая включение примеров без ручного подсчёта потоков."""
 
 import re
 import signal
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -32,13 +27,7 @@ def _env(monkeypatch, db, **extra):
 
 
 def _uncomment_examples(source: str) -> str:
-    """
-    Делает то же, что делает пользователь: снимает комментарий с примеров в HANDLERS и CRON_JOBS
-    (и с их импорта). Так проверяется сам шаблон, а не его копия в тесте.
-    """
-    source = source.replace("# from handlers import", "from handlers import")
-    for line in ("# partial(ZakazyKlientov),", "# partial(ZakazyKlientovGrouped),",
-                 '# dict(table_name="Document_ZakazKlienta", cron="0 3 * * *",',
+    for line in ('# dict(table_name="Document_ZakazKlienta", cron="0 3 * * *",',
                  '#      date_field="Date", date_from=timedelta(days=3)),',
                  '# dict(table_name="Catalog_Nomenklatura", cron="0 2 * * 0"),',
                  "# from datetime import timedelta"):
@@ -49,6 +38,7 @@ def _uncomment_examples(source: str) -> str:
 def _run(source: str, monkeypatch):
     """Исполняет шаблон, подменив пул потоков: сам run_forever нам тут не нужен."""
     monkeypatch.syspath_prepend(str(CONFIG_DIR))
+    monkeypatch.setattr(sys, 'argv', [str(RUNNER)])
     namespace = {"__name__": "__main__", "__file__": str(RUNNER)}
     from onecdc import stop_signal
 
@@ -95,6 +85,29 @@ signal.signal(signal.SIGINT, lambda *args: None)
     assert stop_signal._previous_handlers == previous
 
 
+def test_runner_full_load_queues_without_starting_replication(db, monkeypatch):
+    from onecdc import Replicator
+
+    _env(monkeypatch, db, ONECDC_AUTOMATIC_FULL_LOAD='false')
+    monkeypatch.delenv('ONECDC_ODATA_URL')
+    monkeypatch.delenv('ONECDC_EXCHANGE_NAME')
+    names = ['Document_ЗаказКлиента', 'Catalog_Номенклатура']
+    with Replicator('http://fake/odata/standard.odata', None, engine=db.engine, db_schema=db.schema) as rep:
+        rep.metadata._sync_objects(names)
+        cmd = [sys.executable, str(RUNNER), '--full-load']
+        bad = subprocess.run([*cmd, names[0], 'Unknown'], capture_output=True, text=True, timeout=15)
+        assert bad.returncode != 0 and 'Unknown' in bad.stderr
+        assert not rep.metadata.list_full_load_required()
+        empty = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=15)
+        assert 'Нет доступных объектов' in empty.stdout
+        rep.metadata.record_cdc_objects({names[0]})
+        bulk = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=15)
+        assert names[0] in bulk.stdout and names[1] not in bulk.stdout
+        assert rep.metadata.list_full_load_required() == [names[0]]
+        subprocess.run([*cmd, *names], check=True, timeout=15)
+        assert set(rep.metadata.list_full_load_required()) == set(names)
+
+
 def test_the_template_as_shipped_runs_one_loop(db, monkeypatch):
     _env(monkeypatch, db)
 
@@ -107,18 +120,14 @@ def test_the_template_as_shipped_runs_one_loop(db, monkeypatch):
 
 
 def test_uncommenting_the_examples_is_enough(db, monkeypatch):
-    """
-    Сценарий аудита дословно: два обработчика и два расписания включены, про числа не вспомнили.
-    Раньше поток оставался один, и витрины молча не считались.
-    """
     _env(monkeypatch, db)
 
     namespace, pool = _run(_uncomment_examples(RUNNER.read_text()), monkeypatch)
 
-    assert len(namespace["HANDLERS"]) == 2 and len(namespace["CRON_JOBS"]) == 2
-    assert pool.call_args.kwargs["max_workers"] == 5, 'репликатор + два обработчика + два расписания'
+    assert "HANDLERS" not in namespace and len(namespace["CRON_JOBS"]) == 2
+    assert pool.call_args.kwargs["max_workers"] == 3, 'репликатор + два расписания'
     engine_pool = namespace["engine"].pool
-    assert engine_pool.size() + engine_pool._max_overflow == 2 + 3 + 4, \
+    assert engine_pool.size() + engine_pool._max_overflow == 2 + 3 + 2, \
         'и по соединению на каждый свой поток'
     for runnable in namespace["RUNNABLES"]:
         owner = getattr(runnable, "__self__", None)
@@ -127,35 +136,61 @@ def test_uncommenting_the_examples_is_enough(db, monkeypatch):
     namespace["replicator"].close()
 
 
-def test_clickhouse_examples_take_the_address_from_the_environment(db, monkeypatch):
-    """
-    Витрины в ClickHouse получают engine из runner.py, а адрес — из окружения: в handlers/ его нет.
-    Раскомментировать engine и сами обработчики достаточно, потоки посчитаются от списка.
-    """
-    pytest.importorskip("clickhouse_connect")
-    _env(monkeypatch, db, ONECDC_CLICKHOUSE_URL="clickhousedb://default:secret@chhost:8123/dwh")
-    source = RUNNER.read_text().replace("# from handlers import", "from handlers import")
-    for line in ("# CLICKHOUSE = create_engine(", '# CLICKHOUSE_SOURCE = "onecdc_pg"',
-                 "# partial(ZakazyKlientovClickHouse, clickhouse=CLICKHOUSE, source_database=CLICKHOUSE_SOURCE),",
-                 "# partial(ZakazyKlientovGroupedClickHouse, clickhouse=CLICKHOUSE, source_database=CLICKHOUSE_SOURCE),"):
-        assert line in source, f'в шаблоне нет строки {line!r}'
-        source = source.replace(line, line.replace("# ", "", 1))
+def test_marts_rebuild_queues_only_enabled_mart(db, monkeypatch):
+    from dbmerge import rebuild_requested
 
-    namespace, pool = _run(source, monkeypatch)
+    _env(monkeypatch, db)
+    monkeypatch.syspath_prepend(str(CONFIG_DIR))
+    script = CONFIG_DIR / 'runner_marts.py'
+    source = script.read_text().replace('# from handlers import ZakazyKlientov,',
+                                        'from handlers import ZakazyKlientov,')
+    source = source.replace('# ZakazyKlientov,', 'ZakazyKlientov,')
+    monkeypatch.setattr(sys, 'argv', [str(script), '--rebuild', 'ZakazyKlientovGrouped'])
+    with pytest.raises(SystemExit, match='не включена'):
+        exec(compile(source, str(script), 'exec'), {'__name__': '__main__'})
+    monkeypatch.setattr(sys, 'argv', [str(script), '--rebuild', 'ZakazyKlientov'])
+    with mock.patch('concurrent.futures.ThreadPoolExecutor') as pool:
+        exec(compile(source, str(script), 'exec'), {'__name__': '__main__'})
+    pool.assert_not_called()
+    assert rebuild_requested(db.engine, (db.schema, 'ZakazyKlientov'), schema=db.schema)
 
-    clickhouse = namespace["CLICKHOUSE"]
-    assert clickhouse.url.host == "chhost" and clickhouse.url.database == "dwh"
-    assert [type(h).__name__ for h in namespace["marts"]] == \
-        ["ZakazyKlientovClickHouse", "ZakazyKlientovGroupedClickHouse"]
-    assert all(h.clickhouse is clickhouse for h in namespace["marts"]), 'один пул на все витрины'
-    assert all(h.database == "dwh" for h in namespace["marts"]), 'база витрин — из адреса'
-    assert all(h.source_database == "onecdc_pg" for h in namespace["marts"])
-    assert pool.call_args.kwargs["max_workers"] == 3, 'репликатор + два обработчика'
-    for runnable in namespace["RUNNABLES"]:
-        owner = getattr(runnable, "__self__", None)
-        if owner is not None and hasattr(owner, "close"):
-            owner.close()
-    namespace["replicator"].close()
+
+def test_empty_marts_need_no_connection(monkeypatch):
+    monkeypatch.delenv('ONECDC_DB_URL', raising=False)
+    with mock.patch('sqlalchemy.create_engine') as create:
+        _, pool = _run((CONFIG_DIR / 'runner_marts.py').read_text(), monkeypatch)
+    create.assert_not_called()
+    pool.assert_not_called()
+
+
+@pytest.mark.parametrize('postgres,clickhouse', [(True, False), (False, True), (True, True)])
+def test_mart_examples(db, monkeypatch, postgres, clickhouse):
+    _env(monkeypatch, db, ONECDC_POLL_INTERVAL='12', ONECDC_CLICKHOUSE_SOURCE_DATABASE='custom_pg')
+    monkeypatch.delenv('ONECDC_CLICKHOUSE_URL', raising=False)
+    names = []
+    if postgres:
+        names.extend(['ZakazyKlientov', 'ZakazyKlientovGrouped'])
+    if clickhouse:
+        pytest.importorskip('clickhouse_connect')
+        monkeypatch.setenv('ONECDC_CLICKHOUSE_URL', 'clickhousedb://default:secret@chhost:8123/dwh')
+        names.extend(['ZakazyKlientovClickHouse', 'ZakazyKlientovGroupedClickHouse'])
+    source = (CONFIG_DIR / 'runner_marts.py').read_text()
+    for name in names:
+        source = source.replace(f'# from handlers import {name},', f'from handlers import {name},')
+        source = source.replace(f'# {name},', f'{name},')
+    with mock.patch('dbmerge.request_stop'):
+        _, pool = _run(source, monkeypatch)
+    assert pool.call_args.kwargs['max_workers'] == len(names)
+    calls = pool.return_value.__enter__.return_value.submit.call_args_list
+    assert all(call.kwargs == {'poll_interval': 12.0} for call in calls)
+    marts = [call.args[0].__self__ for call in calls]
+    assert [type(m).__name__ for m in marts] == names
+    if clickhouse:
+        first, second = marts[-2:]
+        assert first.clickhouse is second.clickhouse
+        assert first.clickhouse.url.host == 'chhost'
+        assert first.database == second.database == 'dwh'
+        assert first.source_database == second.source_database == 'custom_pg'
 
 
 def test_1c_without_authentication_works_here_too(db, monkeypatch):

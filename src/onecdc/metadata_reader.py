@@ -11,17 +11,19 @@ import requests
 import threading
 from typing import Any
 from collections import UserDict
+from collections.abc import Iterable
 from contextlib import nullcontext
 from datetime import datetime
 
 import xmltodict
 from sqlalchemy import (String, Uuid, BigInteger, Integer, SmallInteger, Numeric, Boolean, DateTime,
-                        Float, JSON, Column, Engine, MetaData, Table, case, func, inspect, select, update)
+                        Float, JSON, Column, Engine, MetaData, Table, bindparam, case, func, inspect, select, update)
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import NoSuchTableError
 from dbmerge import dbmerge
 
 from onecdc.name_mapper import SCOPE_OBJECT, NameMapper, field_scope
-from onecdc.db_logs import align_timestamp_columns
+from onecdc.db_logs import LOAD_TYPE_CHANGES, REPLICATOR_LOG, align_timestamp_columns
 from onecdc.common_functions import (format_bytes, odata_auth_header,
                                      parse_object_full_name, raise_for_status)
 from onecdc.logging_config import get_logger, load_mode, LOAD_MODE_METADATA
@@ -30,7 +32,14 @@ logger = get_logger(__name__)
 
 
 class FullLoadRequestError(RuntimeError):
-    """Не удалось сохранить заказ при изменении схемы. Нельзя продолжать CDC."""
+    """Не удалось поставить объект в очередь полной выгрузки.
+
+    Args:
+        message: Причина отказа.
+    """
+
+    def __init__(self, message: str):
+        super().__init__(message)
 
 # Таймауты HTTP-запросов к 1С по умолчанию: (connect, read) в секундах. requests с timeout=None
 # висит бесконечно при недоступном сервере.
@@ -50,6 +59,47 @@ def resolve_timeout(request_timeout: float | tuple[float, float] | None):
 
 # Таблица-реестр объектов 1С и состояния их полной выгрузки (см. MetadataReader).
 METADATA_OBJECTS_TABLE = 'onecdc_metadata_objects'
+
+
+def request_full_load(engine: Engine, names: Iterable[str] | None = None, *,
+                      schema: str | None = None, reason: str = 'Manual request') -> list[str]:
+    """Заказать выгрузку без обращения к 1С. None — виденные в CDC объекты схемы, [] — ни одного."""
+    requested = None if names is None else ({names} if isinstance(names, str) else set(names))
+    if requested is not None and not requested:
+        return []
+    try:
+        table = Table(METADATA_OBJECTS_TABLE, MetaData(), schema=schema, autoload_with=engine)
+    except NoSuchTableError:
+        raise FullLoadRequestError('Нет реестра объектов. Сначала запустите репликацию.') from None
+    c = table.c
+    if requested is None and 'received_via_cdc' not in c:
+        raise FullLoadRequestError('Для массовой выгрузки сначала обновите метаданные репликатора.')
+    target = c.received_via_cdc.is_(True) if requested is None else c.object_full_name.in_(requested)
+    with engine.begin() as conn:
+        rows = conn.execute(select(c.object_full_name, c.full_load_is_required, c.full_load_request_reason,
+                                   c.full_load_owner).where(target, c.absent_from_metadata.is_not(True))
+                            .order_by(c.object_full_name).with_for_update()).all()
+        queued = [r.object_full_name for r in rows]
+        if requested and (missing := requested.difference(queued)):
+            raise FullLoadRequestError('Заявки не поставлены. Нет в реестре или публикации 1С: '
+                                       + ', '.join(sorted(missing)))
+        if rows:
+            conn.execute(update(table).where(c.object_full_name == bindparam('target_name')).values(
+                full_load_is_required=True, full_load_requested_at=func.clock_timestamp(),
+                full_load_request_reason=bindparam('new_reason')),
+                [{'target_name': row.object_full_name, 'new_reason': _request_reason(row, reason)}
+                 for row in rows])
+    logger.info('Full load requested for %d objects: %s', len(queued), ', '.join(queued))
+    return queued
+
+
+def _request_reason(row, reason):
+    previous = row.full_load_request_reason
+    if not row.full_load_is_required or not previous:
+        return reason
+    if row.full_load_owner or reason not in previous.split('\n'):
+        return f'{previous}\n{reason}'
+    return previous
 
 # dbmerge добавляет колонки, но не меняет тип существующих. merged_on отдельно
 # обрабатывает align_merge_timestamps с учётом зависимых представлений.
@@ -642,7 +692,7 @@ class MetadataReader(UserDict):
                 'fields': field_names,
                 'fields_en': [mapper.map_field_name(f, object_full_name) for f in field_names],
                 # эти значения устанавливаются только при insert, из update они исключены
-                'full_load_is_required': False, 'last_full_load_dt': None,
+                'received_via_cdc': False, 'full_load_is_required': False, 'last_full_load_dt': None,
                 'full_load_requested_at': None,
                 'full_load_request_reason': None, 'last_full_load_reason': None,
                 'last_full_load_rows_modified': None, 'last_full_load_minutes': None,
@@ -675,6 +725,7 @@ class MetadataReader(UserDict):
                                  'object_full_name_en': String(), 
                                  'fields': json_type,
                                  'fields_en': json_type,
+                                 'received_via_cdc': Boolean(),
                                  'full_load_is_required': Boolean(),
                                  **_FULL_LOAD_TIMESTAMPS,
                                  'full_load_request_reason': String(),
@@ -687,7 +738,7 @@ class MetadataReader(UserDict):
                                  # (см. DB_NOW_WITH_TIMEZONE).
                                  'merged_on': DateTime(timezone=True)
                                  },
-                     skip_update_fields=['full_load_is_required', 'last_full_load_dt',
+                     skip_update_fields=['received_via_cdc', 'full_load_is_required', 'last_full_load_dt',
                                          'full_load_requested_at',
                                          'full_load_request_reason', 'last_full_load_reason',
                                          'last_full_load_rows_modified',
@@ -696,11 +747,11 @@ class MetadataReader(UserDict):
                                          'full_load_heartbeat_at']) as merge:
             result = merge.exec()
             table = merge.table
-        self.objects_table = self._migrate_metadata_schema(table)
+        self.objects_table = self._migrate_metadata_schema(table, objects)
         if result is not None and result.deleted_row_count:
             self._warn_about_absent(result.deleted_row_count)
 
-    def _migrate_metadata_schema(self, table: Table) -> Table:
+    def _migrate_metadata_schema(self, table: Table, objects) -> Table:
         """Применяет изменения схемы метаданных, которые не выполняет dbmerge.
 
         Каждый шаг проверяет свою применимость и возвращает актуальное описание таблицы.
@@ -712,7 +763,30 @@ class MetadataReader(UserDict):
             if align_timestamp_columns(self.engine, expected):
                 table = Table(table.name, MetaData(), schema=table.schema, autoload_with=self.engine)
             table = self._migrate_pending_cdc_message(table)
+            self._restore_cdc_history(table, objects)
         return table
+
+    def _restore_cdc_history(self, table, objects):
+        # NULL остаётся только у старых строк. После успешного переноса журнал больше не читаем.
+        c = table.c
+        with self.engine.begin() as conn:
+            unknown = c.received_via_cdc.is_(None)
+            if not conn.scalar(select(1).select_from(table).where(unknown).limit(1)):
+                return
+            seen = False
+            if inspect(conn).has_table(REPLICATOR_LOG, schema=table.schema):
+                log = Table(REPLICATOR_LOG, MetaData(), schema=table.schema, autoload_with=conn).c
+                # До 2.4.0 успешное сохранение отмечалось только временем завершения.
+                completed = log.finished_at.is_not(None)
+                if 'status' in log:
+                    completed = (log.status == 'completed') | (log.status.is_(None) & completed)
+                history = select(log.object).where(log.type == LOAD_TYPE_CHANGES,
+                                                   completed, log.object.is_not(None))
+                seen = c.object_full_name.in_(history.distinct())
+                parts = [name for name, obj in objects.items() if obj.is_table_part]
+                if parts:
+                    seen = seen & c.object_full_name.not_in(parts)
+            conn.execute(update(table).where(unknown).values(received_via_cdc=seen))
 
     def _migrate_pending_cdc_message(self, table: Table) -> Table:
         """Перенос отметок 2.4.0 и удаление колонки — одна транзакция."""
@@ -728,6 +802,8 @@ class MetadataReader(UserDict):
             legacy = Table(table.name, MetaData(), schema=table.schema, autoload_with=conn)
             if 'pending_cdc_message' in legacy.c:
                 c = legacy.c
+                conn.execute(update(legacy).where(c.pending_cdc_message.is_not(None))
+                             .values(received_via_cdc=True))
                 conn.execute(update(legacy).where(
                     c.pending_cdc_message.is_not(None), c.last_full_load_dt.is_(None),
                     c.full_load_is_required.is_not(True)).values(
@@ -758,6 +834,15 @@ class MetadataReader(UserDict):
                 "just now): %s. Their changes will no longer arrive; their tables and their state "
                 "(full load claim, history) are left untouched",
                 marked, len(names), ', '.join(sorted(fresh)))
+
+    def record_cdc_objects(self, names: set[str]) -> None:
+        """Запомнить владельцев из сохранённого пакета, независимо от автоматических выгрузок."""
+        t = self.objects_table
+        if not names or t is None:
+            return
+        with self.engine.begin() as conn:
+            conn.execute(update(t).where(t.c.object_full_name.in_(names),
+                                         t.c.received_via_cdc.is_not(True)).values(received_via_cdc=True))
 
     def require_full_load_if_new(self, object_full_name: str, *, enabled: bool = True,
                                  reason: str = 'Object has never been fully loaded') -> bool:
@@ -830,15 +915,9 @@ class MetadataReader(UserDict):
                                       table.c.full_load_owner).where(where).with_for_update()).first()
             if row is None:
                 raise RuntimeError(f'Cannot queue {object_full_name}: missing registry entry')
-            if row.full_load_is_required:
-                if only_if_idle:
-                    return None
-                previous = row.full_load_request_reason
-                if previous:
-                    if row.full_load_owner or reason not in previous.split('\n'):
-                        reason = f'{previous}\n{reason}'
-                    else:
-                        reason = previous
+            if row.full_load_is_required and only_if_idle:
+                return None
+            reason = _request_reason(row, reason)
             return conn.execute(update(table).where(where).values(
                 full_load_is_required=True, full_load_request_reason=reason,
                 full_load_requested_at=func.clock_timestamp()).returning(
@@ -852,13 +931,6 @@ class MetadataReader(UserDict):
                                       t.c.absent_from_metadata).where(
                 t.c.object_full_name == name).with_for_update()).one()
             return row, conn.scalar(select(func.clock_timestamp()))
-
-    def clear_recovery_request(self, conn, name, requested_at, owner):
-        """Прямой вызов может снять только собственную страховку, не чужой заказ."""
-        t = self.objects_table
-        conn.execute(update(t).where(t.c.object_full_name == name, t.c.full_load_owner == owner,
-                                     t.c.full_load_requested_at == requested_at).values(
-            full_load_is_required=False, full_load_requested_at=None, full_load_request_reason=None))
 
     def was_fully_loaded(self, object_full_name: str) -> bool:
         """

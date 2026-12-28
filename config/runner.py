@@ -1,21 +1,11 @@
 """
-Шаблон запуска репликатора, обработчиков витрин и полных выгрузок по расписанию.
-
-Запуск: python runner.py. Каталог handlers/ должен находиться рядом: Python добавляет
-каталог скрипта в sys.path. В Docker эти файлы монтируются в /config.
-
-После настройки окружения шаблон запускает репликацию изменений. Чтобы подключить
-примеры обработчиков и расписаний, раскомментируйте импорты и элементы HANDLERS и CRON_JOBS.
-Число рабочих потоков и предел основного пула соединений рассчитываются по этим спискам.
-Контракт витрин dbmerge и общий журнал описаны в MARTS.md; расписания — в README_API.md.
+Репликация и полные выгрузки по расписанию. Запуск: python config/runner.py.
+Поставить объект в очередь и выйти: python config/runner.py --full-load Document_ЗаказКлиента
+В Docker скрипт монтируется в /config. Витрины настраиваются отдельно в runner_marts.py.
+Для расписаний раскомментируйте нужные элементы CRON_JOBS и импорт timedelta ниже.
 
 Параметры Replicator берутся из окружения и передаются явно. При необходимости значение
 можно задать прямо в конструкторе, например odata_auth=None для публикации без авторизации.
-
-Каждый MartHandler работает в своём потоке. Порядок обработчиков не определён: если одна
-витрина зависит от другой, приложение должно само согласовать их обновление. Репликатор
-передаёт сигналы через общий журнал dbmerge_tracking, поэтому обработчики можно запускать
-и в отдельных процессах.
 
 Для второго узла обмена создайте ещё один Replicator: добавьте его цикл в RUNNABLES,
 включите его в stop_all() и завершите через close(); пересчитайте предел пула.
@@ -26,8 +16,10 @@ ONECDC_MODE этот файл НЕ читает: состав и режим ра
 Переменная действует на стандартную команду onecdc, которую образ запускает без runner.py.
 """
 
+import argparse
 import logging
 import os
+import signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 # Нужен расписаниям (FullLoadCron ниже), когда грузится не весь объект, а свежий хвост.
@@ -36,33 +28,7 @@ from functools import partial
 from sqlalchemy import create_engine
 
 from onecdc import FullLoadCron, Replicator
-from dbmerge import MergeTracker, request_stop
-import signal
-
-# from handlers import ZakazyKlientov, ZakazyKlientovGrouped
-# from handlers import ZakazyKlientovClickHouse, ZakazyKlientovGroupedClickHouse
-
-# --- Что считаем и что выгружаем по расписанию ---------------------------------------------------
-
-# Витрины в ClickHouse: ClickHouse сам читает загруженные таблицы из основной БД (PostgreSQL) и пишет
-# результат к себе. Подключение к нему обработчик получает в конструкторе, а адрес с паролем — только
-# отсюда, из окружения: в handlers/ их нет, и тесты подставляют туда своё подключение. Драйвер —
-# clickhouse-connect (pip install onecdc[clickhouse]); база витрин — в пути адреса.
-# create_engine ничего не открывает: ошибка в адресе проявится при первом прогоне обработчика.
-# Пул общий для всех витрин ClickHouse; каждая держит одно соединение на время своего merge.
-# CLICKHOUSE = create_engine(os.environ["ONECDC_CLICKHOUSE_URL"], pool_pre_ping=True)
-# База ClickHouse с движком PostgreSQL, через которую он читает схему репликатора. Её один раз создаёт
-# администратор ClickHouse, пароль PostgreSQL хранится там же (см. handlers/zakazy_klientov_clickhouse.py).
-# CLICKHOUSE_SOURCE = "onecdc_pg"
-
-# Обработчики витрин: пример, замените на свои. Считают витрины из уже загруженных таблиц, каждый
-# своим циклом. Классы — в handlers/ рядом.
-HANDLERS = [
-    # partial(ZakazyKlientov),
-    # partial(ZakazyKlientovGrouped),
-    # partial(ZakazyKlientovClickHouse, clickhouse=CLICKHOUSE, source_database=CLICKHOUSE_SOURCE),
-    # partial(ZakazyKlientovGroupedClickHouse, clickhouse=CLICKHOUSE, source_database=CLICKHOUSE_SOURCE),
-]
+from dbmerge import request_stop
 
 # Полные выгрузки по расписанию: пример, замените на свои.
 #
@@ -88,6 +54,12 @@ CRON_JOBS = [
     # dict(table_name="Catalog_Nomenklatura", cron="0 2 * * 0"),
 ]
 
+parser = argparse.ArgumentParser(description='Репликация 1С и полные выгрузки по расписанию',
+                                 allow_abbrev=False)
+parser.add_argument('--full-load', nargs='*', metavar='ОБЪЕКТ',
+                    help='Заказать полную выгрузку по object_full_name. Без имён — только виденные в CDC объекты.')
+args = parser.parse_args()
+
 # --- Параметры -----------------------------------------------------------------------------------
 
 # Основные переменные совпадают с настройками команды onecdc; различия — в README_ENV.md.
@@ -108,8 +80,7 @@ AUTOMATIC_FULL_LOAD = os.environ.get("ONECDC_AUTOMATIC_FULL_LOAD", "true").strip
 REPLICATOR_CONNECTIONS = 3
 
 # Верхний предел основного пула: три соединения плюс по одному на каждый параллельный
-# поток полной выгрузки, обработчик и расписание. Это ориентир; пользовательский обработчик
-# может потребовать несколько соединений. Подробнее — README_DB.md.
+# поток полной выгрузки и расписание. Подробнее — README_DB.md.
 #
 # pool_size задаёт число сохраняемых соединений, max_overflow — дополнительный предел
 # при нагрузке. Пул общий: конкретные соединения не закреплены за ролью потока.
@@ -117,11 +88,26 @@ REPLICATOR_CONNECTIONS = 3
 engine = create_engine(
     os.environ["ONECDC_DB_URL"],
     pool_size=REPLICATOR_CONNECTIONS,
-    max_overflow=FULL_LOAD_WORKERS + len(HANDLERS) + len(CRON_JOBS),
+    max_overflow=FULL_LOAD_WORKERS + len(CRON_JOBS),
     pool_pre_ping=True,
 )
 
 DB_SCHEMA = os.environ.get("ONECDC_DB_SCHEMA")
+if args.full_load is not None:
+    from onecdc import FullLoadRequestError, request_full_load
+
+    try:
+        queued = request_full_load(engine, args.full_load or None, schema=DB_SCHEMA, reason='runner.py --full-load')
+    except FullLoadRequestError as exc:
+        raise SystemExit(str(exc)) from None
+    finally:
+        engine.dispose()
+    if queued:
+        print(f'В очереди полной выгрузки: {len(queued)}', *queued, sep='\n')
+    else:
+        print('Нет доступных объектов, полученных через CDC.')
+    raise SystemExit(0)
+
 # Схема таблиц ключей полной выгрузки; по умолчанию используется схема данных.
 # Эти UNLOGGED-таблицы общие для соединений пула. Временные таблицы самого dbmerge
 # создаются в сессионной схеме PostgreSQL и от DB_TEMP_SCHEMA не зависят.
@@ -132,9 +118,6 @@ DB_TEMP_SCHEMA = os.environ.get("ONECDC_DB_TEMP_SCHEMA")
 # недоступна из другой.
 ODATA_USER = os.environ.get("ONECDC_ODATA_USER")
 
-tracker = MergeTracker(engine, schema=DB_SCHEMA)
-marts = [factory(engine, tracker=tracker, schema=DB_SCHEMA) for factory in HANDLERS]
-
 replicator = Replicator(
     odata_url=os.environ["ONECDC_ODATA_URL"],
     odata_auth=((ODATA_USER, os.environ.get("ONECDC_ODATA_PASSWORD", "")) if ODATA_USER else None),
@@ -143,7 +126,6 @@ replicator = Replicator(
     queue_guid=os.environ.get("ONECDC_QUEUE_GUID", ""),
     engine=engine,
     db_schema=DB_SCHEMA,
-    tracker=tracker,
     db_temp_schema=DB_TEMP_SCHEMA,
     full_load_workers=FULL_LOAD_WORKERS,
     automatic_full_load=AUTOMATIC_FULL_LOAD,
@@ -156,11 +138,8 @@ logging.getLogger("onecdc").setLevel(LOG_LEVEL)
 
 # --- Запуск ---------------------------------------------------------------------------------------
 
-# По потоку на каждый run_forever. Считаем от списка, а не помним число: единственный поток,
-# занятый репликатором навсегда, оставил бы задания обработчиков в очереди пула — витрины не
-# обновлялись бы, и ни одной ошибки при этом не появилось бы.
+# По потоку на каждый цикл, включая расписания.
 RUNNABLES = [partial(replicator.run_forever, interval=POLL_INTERVAL)]
-RUNNABLES += [partial(mart.run_forever, poll_interval=POLL_INTERVAL) for mart in marts]
 cron_jobs = [FullLoadCron(replicator, **job) for job in CRON_JOBS]
 RUNNABLES += [job.run_forever for job in cron_jobs]
 
@@ -183,7 +162,4 @@ try:
             stop_all()
 finally:
     replicator.close()
-    tracker.close()
     engine.dispose()
-    if 'CLICKHOUSE' in globals():
-        CLICKHOUSE.dispose()

@@ -64,7 +64,7 @@ def test_the_image_installs_an_exact_version():
     """Версия образа = версия пакета: диапазон здесь сделал бы образ невоспроизводимым."""
     dockerfile = DOCKERFILE.read_text()
 
-    assert re.search(r'pip install .*onecdc\[postgres\]==\$\{ONECDC_VERSION\}', dockerfile)
+    assert re.search(r'pip install .*onecdc\[postgres,clickhouse\]==\$\{ONECDC_VERSION\}', dockerfile)
     # Базовый образ по тегу — решение осознанное, и оно объяснено на месте.
     assert 'FROM python:' in dockerfile
     assert 'патчи безопасности' in dockerfile, 'почему не дайджест — должно быть написано'

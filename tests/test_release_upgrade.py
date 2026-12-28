@@ -67,7 +67,15 @@ def _restore(db, version):
                 ('Catalog_Queued', true, NULL), ('Catalog_Loaded', false, now()),
                 ('Catalog_Pending', false, NULL);
             INSERT INTO onecdc_replicator_log (object, started_at) VALUES ('old', now());
+            INSERT INTO onecdc_replicator_log (object, started_at, type, finished_at) VALUES
+                ('Catalog_Loaded', now(), 'changes', now()),
+                ('Catalog_Pending', now(), 'full', now()),
+                ('Catalog_Pending', now(), 'changes', NULL);
         ''')
+        if version in ('2.4.0', '2.4.1'):
+            conn.exec_driver_sql("""UPDATE onecdc_replicator_log SET status =
+                CASE WHEN finished_at IS NULL THEN 'failed' ELSE 'completed' END,
+                finished_at = now() WHERE type IS NOT NULL""")
         if version == '2.4.0':
             conn.exec_driver_sql('UPDATE onecdc_metadata_objects SET pending_cdc_message = 17')
         return conn.scalar(text('SELECT last_full_load_dt::timestamptz FROM onecdc_metadata_objects '
@@ -92,10 +100,11 @@ def test_direct_upgrade(db, fresh, version):
                 log_id = log.start('Test', 'Catalog_Queued', 17, 'changes')
                 log.write_result(log_id, finish=True)
             with db.engine.connect() as conn:
-                rows = conn.execute(select(t.c.object_full_name, t.c.last_full_load_dt,
+                rows = conn.execute(select(t.c.object_full_name, t.c.last_full_load_dt, t.c.received_via_cdc,
                                            t.c.full_load_requested_at, t.c.full_load_request_reason))
                 state = {row.object_full_name: row for row in rows}
-                assert dict(conn.execute(select(log.table.c.object, log.table.c.status)).all()) == {
+                assert dict(conn.execute(select(log.table.c.object, log.table.c.status).where(
+                    log.table.c.object.in_(['old', 'Catalog_Queued']))).all()) == {
                     'old': None, 'Catalog_Queued': 'completed'}
         actual = _structure(db.engine, db.schema)
         for kind, required in fresh.items():
@@ -103,6 +112,8 @@ def test_direct_upgrade(db, fresh, version):
             assert not (missing := required - actual[kind]), (kind, missing)
         assert not any(c[1] == 'pending_cdc_message' for c in actual['columns'])
         assert set(state) == set(OBJECTS)
+        assert {name for name, row in state.items() if row.received_via_cdc} == (
+            set(OBJECTS) if version == '2.4.0' else {'Catalog_Loaded'})
         assert state['Catalog_Loaded'].last_full_load_dt == loaded_at
         if version == '2.4.0':
             assert state['Catalog_Pending'].full_load_requested_at is not None

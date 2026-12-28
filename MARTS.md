@@ -67,7 +67,12 @@ OneCDC нужен только как производитель данных и
 в [examples dbmerge 2.10.0](https://github.com/pavel-v-sobolev/dbmerge/tree/2.10.0/examples).
 Контракт этой версии описан в [TRACKING_AND_MARTS.md](https://github.com/pavel-v-sobolev/dbmerge/blob/2.10.0/TRACKING_AND_MARTS.md).
 
-`config/runner_marts.py` запускает две PostgreSQL-витрины для регистра «Заказы клиентов».
+В [config/runner_marts.py](config/runner_marts.py) все примеры отключены. Раскомментируйте импорт
+и нужные классы в `POSTGRES_MARTS` или `CLICKHOUSE_MARTS`. Можно включить оба списка.
+В Docker скрипт запускается вместе с `runner.py`, вне контейнера — `python config/runner_marts.py`.
+После изменения списка витрин или кода обработчика выполните `docker exec onecdc marts --restart`.
+Команда запускает и первую витрину без остановки CDC. Это не пересборка данных: для неё есть `marts --rebuild КЛАСС`.
+Укажите те же `ONECDC_DB_URL` и `ONECDC_DB_SCHEMA`, что и у репликатора.
 Все четыре примера `ZakazyKlientov*` используют `dbmerge.MartHandler` и передают
 `SELECT` напрямую через `source_query` и при пересборке, и при обработке изменений.
 `setup` не создаёт представлений.

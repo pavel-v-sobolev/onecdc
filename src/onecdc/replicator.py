@@ -949,7 +949,9 @@ class Replicator:
         # automatic_full_load: тогда репликатор только читает изменения, а выгрузку ставят руками
         # (флаг full_load_is_required) или расписанием.
         owners = {name for name, batch in (*self.changes.items(), *self.changes.deletions.items())
-                  if not batch.metadata_obj.is_table_part and name not in self._warned_unloaded_objects}
+                  if not batch.metadata_obj.is_table_part}
+        self.metadata.record_cdc_objects(owners)
+        owners -= self._warned_unloaded_objects
         if owners and not self._require_full_load_for_new_objects(owners):
             return
         
@@ -1240,7 +1242,7 @@ class Replicator:
                   date_to: date | datetime | str | None = None,
                   mark_missing: bool = True,
                   skip_if_busy: bool = True, *, reason: str = 'direct call',
-                  record_completion: bool = False, _source: str = 'direct') -> int:
+                  _source: str = 'direct') -> int:
         """
         Прочитать объект 1С и обновить его таблицу вместе с табличными частями.
 
@@ -1248,8 +1250,8 @@ class Replicator:
         регистры с таким полем сразу используют окна. `$skip` не обеспечивает согласованного
         снимка меняющегося источника; ограничения описаны в DESIGN.md.
 
-        По умолчанию вызов управляет захватом объекта, но не записывает завершение в реестр
-        объектов. При остановке между страницами вызывается
+        Без границ периода завершение записывается в реестр. Выгрузка за период
+        не снимает заявку на полную выгрузку. При остановке между страницами вызывается
         FullLoadStopped; незавершённый прогон не помечает непрочитанные строки отсутствующими.
 
         Args:
@@ -1266,8 +1268,6 @@ class Replicator:
             skip_if_busy: Пропустить занятый объект, записать предупреждение и вернуть `0`.
                 При `False` вместо пропуска вызывается `FullLoadBusy`.
             reason: Причина запуска для журнала.
-            record_completion: При успешной выгрузке всего объекта записать метрики и снять
-                только заказ, поступивший до старта. Для ограниченного периода недопустимо.
             _source: Внутренний источник запуска для журнала: direct, cron или queue.
 
         Returns:
@@ -1284,8 +1284,6 @@ class Replicator:
         batch_size = _check_batch_size(batch_size)
         date_from = _check_period_bound(date_from, 'date_from')
         date_to = _check_period_bound(date_to, 'date_to')
-        if record_completion and (date_from is not None or date_to is not None):
-            raise ValueError('record_completion requires a full load without date bounds')
         object_name = self.metadata.resolve_object_name(object_name)
         self._refuse_table_part(object_name)
         if date_field:
@@ -1322,16 +1320,13 @@ class Replicator:
                                                   started_at=started_at)
                 self._check_not_stopping(object_name)
                 with self.engine.begin() as conn:
-                    if registered and record_completion:
+                    if registered and not run.partial:
                         pending = self.metadata.mark_full_loaded(
                             object_name, rows_modified=rows_modified, reason=start_reason,
                             minutes=round((time.monotonic() - started) / 60, 3),
                             started_at=started_at, owner=self._full_load_claim.owner,
                             initial_reason=order.full_load_request_reason,
                             recovery_at=run.recovery_at, connection=conn)
-                    elif run.recovery_at is not None:
-                        self.metadata.clear_recovery_request(conn, object_name, run.recovery_at,
-                                                             self._full_load_claim.owner)
                     log.write_result(log_id, finish=True, connection=conn,
                                      skipped_entries=run.skipped_entries,
                                      mark_missing_performed=run.marking_performed,
@@ -2399,8 +2394,7 @@ class Replicator:
             # skip_if_busy=False: занят объект или нет, решает сам full_load — он же и занимает.
             # Но нам этот случай надо отличить от «выгрузили, расхождений нет»: отметить объект
             # выгруженным, не выгрузив его, значит снять заказ и больше к нему не вернуться.
-            self.full_load(object_full_name, skip_if_busy=False, record_completion=True,
-                           _source='queue')
+            self.full_load(object_full_name, skip_if_busy=False, _source='queue')
             self._full_load_retry_at.pop(object_full_name, None)
             self._full_load_delay.pop(object_full_name, None)
         except FullLoadBusy:

@@ -5,8 +5,12 @@
 Без живой 1С, но с локальным PostgreSQL (см. conftest.py).
 """
 
+import logging
+
+import pytest
 from sqlalchemy import func, inspect, select, text, update
 
+from onecdc import FullLoadRequestError, request_full_load
 from onecdc.metadata_reader import MetadataReader
 
 
@@ -18,6 +22,39 @@ def _row(reader, object_full_name):
     t = reader.objects_table
     with reader.engine.connect() as c:
         return c.execute(select(t).where(t.c.object_full_name == object_full_name)).mappings().first()
+
+
+def test_request_full_load_selects_seen_available_objects(db, caplog):
+    reader = _reader(db)
+    seen, absent, manual = 'Catalog_A', 'Catalog_B', 'Catalog_C'
+    reader._sync_objects([seen, absent, manual])
+    reader.record_cdc_objects({seen, absent})
+    reader.mark_full_loaded(manual)
+    reader._sync_objects([seen, manual])
+    assert request_full_load(db.engine, [], schema=db.schema) == []
+    with pytest.raises(FullLoadRequestError, match=absent):
+        request_full_load(db.engine, [absent, manual], schema=db.schema)
+    assert not reader.list_full_load_required()
+    with caplog.at_level(logging.INFO, logger='onecdc'):
+        assert request_full_load(db.engine, schema=db.schema) == [seen]
+    assert f'Full load requested for 1 objects: {seen}' in caplog.text
+    assert reader.list_full_load_required() == [seen]
+    assert request_full_load(db.engine, manual, schema=db.schema) == [manual]
+    assert _row(reader, manual).received_via_cdc is False
+    reader._sync_objects([seen, absent, manual])
+    assert request_full_load(db.engine, schema=db.schema) == [seen, absent]
+
+
+def test_request_full_load_preserves_order_during_load(db):
+    reader = _reader(db)
+    name = 'Catalog_A'
+    reader._sync_objects([name])
+    reader.require_full_load(name, reason='first')
+    _, started = reader.start_full_load(name)
+    request_full_load(db.engine, [name], schema=db.schema, reason='second')
+    assert _row(reader, name).full_load_request_reason == 'first\nsecond'
+    reader.mark_full_loaded(name, started_at=started, initial_reason='first')
+    assert reader.list_full_load_required() == [name]
 
 
 def test_missing_registry_entry_does_not_block_other_orders(db, monkeypatch):

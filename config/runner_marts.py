@@ -1,57 +1,94 @@
-"""Отдельный процесс beta-витрин; python config/runner_marts.py.
+"""Витрины: в Docker запускается рядом с runner.py, вручную — python config/runner_marts.py.
 
-Репликатор должен писать в тот же журнал PostgreSQL (та же БД, схема и имя таблицы).
-В отдельном процессе создаётся свой MergeTracker, а не передаётся Python-объект репликатора.
-Раннер закрывает свой tracker после остановки всех витрин.
-Служебная схема журнала и бизнес-схемы источника/витрины задаются независимо.
+В нужном блоке раскомментируйте импорт и одну или несколько строк списка.
+Свои классы из handlers/ добавляйте так же. Можно использовать оба блока одновременно.
+Пустые списки отключают витрины. Для обоих вариантов нужен журнал репликатора в PostgreSQL.
 """
 
+import argparse
+import os
 import signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 
 from sqlalchemy import create_engine
 
-from dbmerge import MergeTracker, request_stop
+from dbmerge import MergeTracker, request_rebuild, request_stop
 
-from handlers import ZakazyKlientov, ZakazyKlientovGrouped
+# ==================== 1. POSTGRES — витрины в PostgreSQL ====================
+# Подключение и схема репликатора: ONECDC_DB_URL и ONECDC_DB_SCHEMA.
+# from handlers import ZakazyKlientov, ZakazyKlientovGrouped
+
+POSTGRES_MARTS = [
+    # ZakazyKlientov,
+    # ZakazyKlientovGrouped,
+]
+
+# ==================== 2. CLICKHOUSE — витрины в ClickHouse ==================
+# ONECDC_CLICKHOUSE_URL — полный URL базы витрин (clickhousedb://user:pass@host:8123/marts).
+# ONECDC_CLICKHOUSE_SOURCE_DATABASE — только имя базы с движком PostgreSQL на том же
+# сервере ClickHouse (по умолчанию onecdc_pg).
+# Базу-источник создаёт администратор ClickHouse, используя именованную коллекцию onecdc_pg:
+# CREATE DATABASE onecdc_pg ENGINE = PostgreSQL(onecdc_pg);
+# Как создать коллекцию, см. handlers/zakazy_klientov_clickhouse.py.
+
 # from handlers import ZakazyKlientovClickHouse, ZakazyKlientovGroupedClickHouse
 
-DB_URL = "postgresql+psycopg2://postgres:postgres@localhost:5432/onecdc"
-POLL_INTERVAL = 60
-DB_SCHEMA = None  # служебная схема; должна существовать, как и бизнес-схемы
-SOURCE_SCHEMA = None
+CLICKHOUSE_MARTS = [
+    # ZakazyKlientovClickHouse,
+    # ZakazyKlientovGroupedClickHouse,
+]
+
+# ==================== Запуск выбранных витрин ================================
 
 
-def main():
-    engine = create_engine(DB_URL, pool_pre_ping=True, pool_size=5, max_overflow=0)
-    try:
-        with MergeTracker(engine, schema=DB_SCHEMA) as tracker:
-            marts = [ZakazyKlientov(engine, tracker=tracker, schema=SOURCE_SCHEMA),
-                     ZakazyKlientovGrouped(engine, tracker=tracker, schema=SOURCE_SCHEMA)]
-            # ClickHouse engine создаёт приложение и dispose() после остановки workers:
-            # ZakazyKlientovClickHouse(engine, clickhouse, 'onecdc_pg',
-            #                          tracker=tracker, schema=SOURCE_SCHEMA)
-            # ZakazyKlientovGroupedClickHouse(engine, clickhouse, 'onecdc_pg',
-            #                                 tracker=tracker, schema=SOURCE_SCHEMA)
-            previous_signals = {}
+def main(rebuild=None):
+    if rebuild:
+        enabled = {cls.__name__ for cls in POSTGRES_MARTS + CLICKHOUSE_MARTS}
+        if rebuild not in enabled:
+            raise SystemExit(f'Витрина не включена в runner_marts.py: {rebuild}')
+    count = len(POSTGRES_MARTS) + len(CLICKHOUSE_MARTS)
+    if not count:
+        print('runner_marts.py: витрины не выбраны')
+        return
+
+    schema = os.environ.get('ONECDC_DB_SCHEMA')
+    interval = float(os.environ.get('ONECDC_POLL_INTERVAL', '60'))
+    with ExitStack() as stack:
+        if CLICKHOUSE_MARTS:
+            clickhouse = create_engine(os.environ['ONECDC_CLICKHOUSE_URL'], pool_pre_ping=True)
+            stack.callback(clickhouse.dispose)
+            source = os.environ.get('ONECDC_CLICKHOUSE_SOURCE_DATABASE', 'onecdc_pg')
+
+        engine = create_engine(os.environ['ONECDC_DB_URL'], pool_pre_ping=True,
+                               pool_size=max(5, count), max_overflow=0)
+        stack.callback(engine.dispose)
+        tracker = stack.enter_context(MergeTracker(engine, schema=schema))
+        marts = [cls(engine, tracker=tracker, schema=schema) for cls in POSTGRES_MARTS]
+        if CLICKHOUSE_MARTS:
+            marts.extend(cls(engine, tracker=tracker, schema=schema, clickhouse=clickhouse,
+                             source_database=source) for cls in CLICKHOUSE_MARTS)
+
+        if rebuild:
+            mart = next(m for m in marts if type(m).__name__ == rebuild)
+            request_rebuild(engine, mart.destination, schema=schema)
+            print('В очереди пересборки:', rebuild)
+            return
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(signum, request_stop)
+            stack.callback(signal.signal, signum, previous)
+        with ThreadPoolExecutor(max_workers=count, thread_name_prefix='mart') as executor:
             try:
-                for signum in (signal.SIGTERM, signal.SIGINT):
-                    previous_signals[signum] = signal.signal(signum, request_stop)
-                with ThreadPoolExecutor(max_workers=len(marts), thread_name_prefix='mart') as executor:
-                    try:
-                        futures = [executor.submit(mart.run_forever, poll_interval=POLL_INTERVAL)
-                                   for mart in marts]
-                        for future in as_completed(futures):
-                            future.result()
-                    finally:
-                        # Остановить workers до ожидания executor и закрытия tracker.
-                        request_stop()
+                futures = [executor.submit(mart.run_forever, poll_interval=interval) for mart in marts]
+                for future in as_completed(futures):
+                    future.result()
             finally:
-                for signum, previous in previous_signals.items():
-                    signal.signal(signum, previous)
-    finally:
-        engine.dispose()
+                # Остановить workers до ожидания executor и закрытия tracker.
+                request_stop()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description='Обновление витрин', allow_abbrev=False)
+    parser.add_argument('--rebuild', metavar='КЛАСС', help='Поставить включённую витрину в очередь пересборки и выйти')
+    main(parser.parse_args().rebuild)

@@ -23,16 +23,19 @@ RUN apt-get update \
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# Экстра postgres — psycopg2-binary, колесо, поэтому компилятор и dev-заголовки в образе не нужны.
+# PostgreSQL для репликации (psycopg2-binary) и ClickHouse для витрин (clickhouse-connect).
 RUN test -n "${ONECDC_VERSION}" || (echo "build-arg ONECDC_VERSION is required" >&2; exit 1) \
-    && pip install --no-cache-dir "onecdc[postgres]==${ONECDC_VERSION}"
+    && pip install --no-cache-dir "onecdc[postgres,clickhouse]==${ONECDC_VERSION}"
 
 # Шаблон копируется из рабочего каталога. Собирайте образ из версии репозитория,
 # соответствующей ONECDC_VERSION; готовый шаблон можно извлечь командой ниже.
 #   docker run --rm sobolevp/onecdc:latest tar c -C /opt/onecdc config | tar x
 COPY config /opt/onecdc/config
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
+COPY docker-entrypoint.sh docker-supervisor.py /usr/local/bin/
+# --restart обрабатывает управляющий процесс, остальные аргументы получает скрипт пользователя.
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-supervisor.py \
+    && ln -s docker-supervisor.py /usr/local/bin/runner \
+    && ln -s docker-supervisor.py /usr/local/bin/marts
 
 RUN useradd --create-home --uid 1000 cdc
 USER cdc
