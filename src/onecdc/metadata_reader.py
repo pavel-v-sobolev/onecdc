@@ -16,11 +16,12 @@ from datetime import datetime
 
 import xmltodict
 from sqlalchemy import (String, Uuid, BigInteger, Integer, SmallInteger, Numeric, Boolean, DateTime,
-                        Float, JSON, Engine, MetaData, Table, case, func, inspect, select, update)
+                        Float, JSON, Column, Engine, MetaData, Table, case, func, inspect, select, update)
 from sqlalchemy.dialects.postgresql import JSONB
 from dbmerge import dbmerge
 
 from onecdc.name_mapper import SCOPE_OBJECT, NameMapper, field_scope
+from onecdc.db_logs import align_timestamp_columns
 from onecdc.common_functions import (format_bytes, odata_auth_header,
                                      parse_object_full_name, raise_for_status)
 from onecdc.logging_config import get_logger, load_mode, LOAD_MODE_METADATA
@@ -49,6 +50,14 @@ def resolve_timeout(request_timeout: float | tuple[float, float] | None):
 
 # Таблица-реестр объектов 1С и состояния их полной выгрузки (см. MetadataReader).
 METADATA_OBJECTS_TABLE = 'onecdc_metadata_objects'
+
+# dbmerge добавляет колонки, но не меняет тип существующих. merged_on отдельно
+# обрабатывает align_merge_timestamps с учётом зависимых представлений.
+_FULL_LOAD_TIMESTAMPS = {
+    'full_load_requested_at': DateTime(timezone=True),
+    'last_full_load_dt': DateTime(timezone=True),
+    'full_load_heartbeat_at': DateTime(timezone=True),
+}
 
 type_mapping = {'Guid':Uuid(),
                 'Int64':BigInteger(),
@@ -667,14 +676,12 @@ class MetadataReader(UserDict):
                                  'fields': json_type,
                                  'fields_en': json_type,
                                  'full_load_is_required': Boolean(),
-                                 'full_load_requested_at': DateTime(timezone=True),
+                                 **_FULL_LOAD_TIMESTAMPS,
                                  'full_load_request_reason': String(),
                                  'last_full_load_reason': String(),
-                                 'last_full_load_dt': DateTime(timezone=True),
                                  'last_full_load_rows_modified': Integer(),
                                  'last_full_load_minutes': Float(),
                                  'full_load_owner': String(),
-                                 'full_load_heartbeat_at': DateTime(timezone=True),
                                  'absent_from_metadata': Boolean(),
                                  # Отметка merge — момент, а не настенное время
                                  # (см. DB_NOW_WITH_TIMEZONE).
@@ -699,6 +706,11 @@ class MetadataReader(UserDict):
         Каждый шаг проверяет свою применимость и возвращает актуальное описание таблицы.
         """
         if self.objects_table is None or 'pending_cdc_message' in table.c:
+            expected = Table(table.name, MetaData(),
+                             *(Column(name, typ) for name, typ in _FULL_LOAD_TIMESTAMPS.items()),
+                             schema=table.schema)
+            if align_timestamp_columns(self.engine, expected):
+                table = Table(table.name, MetaData(), schema=table.schema, autoload_with=self.engine)
             table = self._migrate_pending_cdc_message(table)
         return table
 
