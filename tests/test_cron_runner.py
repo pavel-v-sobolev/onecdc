@@ -28,6 +28,7 @@ def _replicator(db, calls, rows_modified=0, fully_loaded=True):
     """
     rep = Replicator(odata_url="http://x", odata_auth=None, exchange_name="E",
                      queue_guid=TEST_QUEUE_GUID, engine=db.engine, db_schema=db.schema)
+    db.resources.callback(rep.close)
     rep.metadata.is_loaded = True
     rep.metadata.was_fully_loaded = lambda object_name: fully_loaded
     properties = {"Ref_Key": "Guid", "Date": "DateTime", "ДатаОтгрузки": "DateTime"}

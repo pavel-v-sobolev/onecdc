@@ -167,24 +167,21 @@ def test_a_vanished_object_is_marked_not_deleted(db):
 def test_the_state_of_a_vanished_object_survives(db):
     # Главное, ради чего пометка и заведена: захват и история переживают исчезновение объекта.
     from onecdc.full_load_claim import FullLoadClaim
+    from dbmerge import MergeTracker
 
     reader = _reader(db)
     reader._sync_objects(["Catalog_A", "Document_B"])
-    claim = FullLoadClaim(db.engine, table_provider=lambda: reader.objects_table,
-                          owner='процесс-1')
-    try:
-        assert claim.claim("Document_B")
-        reader.mark_full_loaded("Document_B", rows_modified=7, minutes=1.5)
-
-        reader._sync_objects(["Catalog_A"])
-
-        row = _row(reader, "Document_B")
-        assert row["full_load_owner"] == 'процесс-1', 'захват снят извне — объект захватит второй процесс'
-        assert row["last_full_load_dt"] is not None, 'история выгрузки потеряна'
-        assert row["last_full_load_rows_modified"] == 7
-        assert "Document_B" in claim.live_claims()
-    finally:
-        claim.close()
+    with MergeTracker(db.engine, schema=db.schema, owner='процесс-1') as tracker:
+        claim = FullLoadClaim(tracker, reader, db.schema)
+        with claim.hold('Document_B') as handle:
+            assert handle is not None
+            reader.mark_full_loaded("Document_B", rows_modified=7, minutes=1.5)
+            reader._sync_objects(["Catalog_A"])
+            row = _row(reader, "Document_B")
+            assert row["full_load_owner"] == claim.marker(handle)
+            assert row["last_full_load_dt"] is not None
+            assert row["last_full_load_rows_modified"] == 7
+            assert "Document_B" in claim.live_claims()
 
 
 def test_require_full_load_if_new(db):

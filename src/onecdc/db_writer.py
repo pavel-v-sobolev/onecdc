@@ -126,15 +126,17 @@ class DBWriter:
         type_change_log_level: Уровень сообщения о переименовании колонки или таблицы.
         before_schema_change: Обработчик перед DDL существующей таблицы. Получает имя объекта,
             новые колонки, изменения типов и список ключевых колонок со сменой типа.
+        full_load_handle: Функция, возвращающая захват текущего прогона для dbmerge.
     """
 
     def __init__(self, engine: Engine, name_mapper: NameMapper, schema: str | None = None,
                  temp_schema: str | None = None, lease_guard=None, request_full_load=None,
                  tracker: MergeTracker | None = None, *, type_change_log_level: int = logging.WARNING,
-                 before_schema_change=None):
+                 before_schema_change=None, full_load_handle=None):
         # Функция без аргументов, отдающая условие «объект всё ещё наш» (см. _still_ours), либо
         # None. Подставляет её тот, кто ведёт аренду, — writer про захваты ничего не знает.
         self.lease_guard = lease_guard
+        self._full_load_handle = full_load_handle
         self.engine = engine
         self.name_mapper = name_mapper
         self.schema = schema
@@ -185,8 +187,8 @@ class DBWriter:
         Строки старше отметки страницы снимок перезаписывает — это и делает полную выгрузку способом
         выровнять данные, а не только добить то, что ни разу не менялось.
 
-        always_touch=True (режим изменений, пока по объекту идёт полная выгрузка): отличие в
-        «шумных» полях снова считается изменением строки, то есть merged_on двигает каждый пакет,
+        always_touch=True (режим изменений, пока по объекту идёт полная выгрузка):
+        принудительное обновление двигает merged_on на каждом пакете,
         даже ничего не поменявший. Это единственный способ отличить «строку никто не переписывал»
         от «строку никто не подтверждал», а для защиты снимка важен именно второй факт: очередь 1С
         хранит ссылки на объекты, а не значения, поэтому изменение «туда и обратно» поступает
@@ -238,8 +240,7 @@ class DBWriter:
         object_key = metadata_obj.object_key
         started_at = full_load_started_at
         scope = 'full_load' if started_at is not None else 'changes'
-        # Под снимком шум перестаёт быть шумом: см. always_touch.
-        skip_compare = [] if always_touch else self._noisy_fields(records, object_name)
+        skip_compare = self._noisy_fields(records, object_name)
 
         # Оба ветвления — в замыкании: merge одной таблицы могут идти одновременно из разных
         # потоков (страница полной выгрузки и пакет изменений), и такой merge повторяют целиком.
@@ -249,10 +250,11 @@ class DBWriter:
                 with dbmerge(engine=self.engine, table_name=table_name, data=records,
                              key=key, data_types=data_types,
                              merged_on_field=MERGED_ON_FIELD, inserted_on_field=INSERTED_ON_FIELD,
-                             skip_compare_fields=skip_compare,
+                             skip_compare_fields=skip_compare, force_update=always_touch,
                              delete_mode='no', schema=self.schema) as merge:
                     return self._exec_merge(
                         merge, scope=scope,
+                        insert_condition=self._still_ours() if started_at is not None else None,
                         update_condition=self._not_touched_since(merge.table, started_at)
                                          if started_at is not None else None)
 
@@ -265,7 +267,7 @@ class DBWriter:
             with dbmerge(engine=self.engine, table_name=table_name, data=records,
                          key=key, data_types=data_types,
                          merged_on_field=MERGED_ON_FIELD, inserted_on_field=INSERTED_ON_FIELD,
-                         skip_compare_fields=skip_compare,
+                         skip_compare_fields=skip_compare, force_update=always_touch,
                          delete_mode='mark',
                          delete_mark_field=self.name_mapper.map_field_name(
                              IS_DELETED_OR_EMPTY_FIELD, object_name),
@@ -301,6 +303,8 @@ class DBWriter:
         """Запустить merge, записав его в журнал, если трекер задан."""
         if self.tracker is None:
             return merge.exec(**exec_kwargs)
+        if scope == 'full_load' and self._full_load_handle is not None:
+            exec_kwargs['lease_handle'] = self._full_load_handle()
         _, result = self.tracker.exec_merge(merge, scope=scope, **exec_kwargs)
         return result
 
@@ -535,7 +539,8 @@ class DBWriter:
         if self._before_schema_change is not None:
             service = {self.name_mapper.map_field_name(f, object_name)
                        for f in (IS_DELETED_OR_EMPTY_FIELD, EXCHANGE_MESSAGE_NO_FIELD)}
-            added = incoming - actual.keys() - service - {MERGED_ON_FIELD, INSERTED_ON_FIELD}
+            # dbmerge 2.12 создаёт и объявленные, но не переданные в пакете колонки.
+            added = (incoming | data_types.keys()) - actual.keys() - service - {MERGED_ON_FIELD, INSERTED_ON_FIELD}
             if added or changed:
                 self._before_schema_change(object_name, added, changed, key_changed)
         if not changed:

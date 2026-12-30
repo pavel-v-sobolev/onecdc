@@ -38,6 +38,7 @@ def _replicator(db):
     engine = db.engine
     rep = Replicator(odata_url="http://x", odata_auth=None,
                      exchange_name="E", queue_guid=TEST_QUEUE_GUID, engine=engine, db_schema=db.schema)
+    db.resources.callback(rep.close)
     # Метаданные «уже загружены» — full_load не пойдёт в сеть; primary_key даёт $orderby.
     rep.metadata.is_loaded = True
     # Date в полях — чтобы date_field проходил проверку существования (full_load разрешает имя
@@ -438,7 +439,8 @@ def test_new_column_in_partial_or_later_page(db, monkeypatch, bounds):
             values = dict(row, Ref_Key=uuid.UUID(int=skip + 1))
             if bounds or skip:
                 values['Extra'] = 'new'
-            self[name] = DataObject(meta, [values])
+            # Позднее поле появляется и в метаданных только на второй странице.
+            self[name] = DataObject(meta if bounds or skip else old, [values])
             return 1
 
         monkeypatch.setattr(DataReader, 'read_object', read)
@@ -606,8 +608,8 @@ def test_a_claimed_object_is_declined_by_the_worker_not_by_dispatch(db, monkeypa
     rep.metadata._sync_objects(["Catalog_X"])
     other.metadata._sync_objects(["Catalog_X"])
     rep.metadata.require_full_load_if_new("Catalog_X")
-    assert other._full_load_claim.claim("Catalog_X")
-    try:
+    with other.claim_full_load("Catalog_X") as claimed:
+        assert claimed
         ex = _RecordingExecutor()
         rep._dispatch_full_loads(ex)
         assert ex.submitted == [("Catalog_X",)], 'очередь не должна ходить в БД за захватом'
@@ -622,8 +624,6 @@ def test_a_claimed_object_is_declined_by_the_worker_not_by_dispatch(db, monkeypa
         # И заказ остался: отметить объект выгруженным, не выгрузив его, значит больше к нему
         # не вернуться.
         assert _flag_row(rep, "Catalog_X").full_load_is_required in (True, 1)
-    finally:
-        other._full_load_claim.close()
 
 
 def test_the_same_object_is_not_queued_twice(db):

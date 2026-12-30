@@ -1,7 +1,7 @@
 """
 Ключи полной выгрузки и пометка строк, отсутствующих в прочитанной области.
 
-Каждая страница добавляет первичные ключи в отдельную UNLOGGED-таблицу. После чтения
+Каждая страница добавляет первичные ключи в отдельную WAL-логируемую таблицу. После чтения
 всех страниц по ней находятся отсутствующие строки. Сбор ключей необходим, потому
 что порядок ссылок в 1С не совпадает с порядком GUID и диапазоны ключей не заменяют
 список прочитанного.
@@ -12,8 +12,9 @@
 разным соединениям, в отличие от сессионной TEMPORARY-таблицы merge.
 """
 
+import re
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import (Column, Index, MetaData, Table, and_, exists, func, insert, not_, or_,
                         select, text, tuple_, update)
@@ -39,7 +40,7 @@ UNIQUE_ID_LENGTH = 8
 
 def mark_orphaned_table_part(engine: Engine, part: Table, owner: Table,
                              link_columns: list[str], owner_key_columns: list[str],
-                             started_at, mark_field: str) -> int:
+                             started_at, mark_field: str, *, lease_handle=None) -> int:
     """
     Пометить строки табличной части с удалённым владельцем; вернуть число изменённых строк.
 
@@ -70,7 +71,18 @@ def mark_orphaned_table_part(engine: Engine, part: Table, owner: Table,
                      link.in_(owner_marked)))
                  .values(**{mark_field: True, 'merged_on': func.now()}))
     with engine.begin() as conn:
-        return conn.execute(statement).rowcount
+        return _execute_mark(conn, statement, lease_handle)
+
+
+def _execute_mark(conn, statement, lease_handle):
+    # Эти UPDATE идут мимо DBMerge. Проверка после ожидания блокировок должна
+    # откатить всю пометку, даже если исходный предикат успел пропустить строки.
+    if lease_handle is not None:
+        statement = statement.where(lease_handle.sql_condition())
+    count = conn.execute(statement).rowcount
+    if lease_handle is not None:
+        lease_handle.guard_progress(conn)
+    return count
 
 
 def drop_orphaned_keys_tables(engine: Engine, schema: str | None = None,
@@ -84,36 +96,35 @@ def drop_orphaned_keys_tables(engine: Engine, schema: str | None = None,
     """
     if engine.dialect.name != 'postgresql':
         return []
-    with engine.connect() as conn:
+    dropped = []
+    with engine.begin() as conn:
+        # Один уборщик на схему. Второй не должен ждать DDL первого и затем
+        # работать с устаревшим списком pg_class.
+        if not conn.scalar(text("SELECT pg_try_advisory_xact_lock("
+                                "hashtext('onecdc.tmpkeys'), hashtext(coalesce(:schema, current_schema())))"),
+                           {'schema': schema}):
+            return []
         names = conn.execute(text("""
-            SELECT c.relname
+            SELECT n.nspname, c.relname
               FROM pg_class c
               JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = COALESCE(:schema, current_schema())
                AND c.relkind = 'r'
-               AND c.relname LIKE :prefix
+               AND starts_with(c.relname, :prefix)
              ORDER BY c.relname"""),
-            {'schema': schema, 'prefix': f'{KEYS_TABLE_PREFIX}%'}).scalars().all()
-        now = conn.scalar(select(DB_NOW_WITH_TIMEZONE))
-
-    cutoff = now - timedelta(hours=older_than_hours)
-    preparer = engine.dialect.identifier_preparer
-    dropped = []
-    for name in names:
-        stamp = name[len(KEYS_TABLE_PREFIX):].split('_', 1)[0]
-        try:
-            created = datetime.strptime(stamp, KEYS_TABLE_TIMESTAMP_FORMAT)
-        except ValueError:
-            # Имя не наше или испорчено — не наше дело.
-            continue
-        if created.replace(tzinfo=now.tzinfo) >= cutoff:
-            continue
-        qualified = preparer.quote(name)
-        if schema:
-            qualified = f'{preparer.quote_schema(schema)}.{qualified}'
-        with engine.begin() as conn:
-            conn.execute(text(f'DROP TABLE IF EXISTS {qualified}'))
-        dropped.append(name)
+            {'schema': schema, 'prefix': KEYS_TABLE_PREFIX}).all()
+        cutoff = conn.scalar(select(DB_NOW_WITH_TIMEZONE)) - timedelta(hours=older_than_hours)
+        for namespace, name in names:
+            match = re.fullmatch(r'tmpkeys_([0-9]{12})_.+_[0-9a-f]{8}', name)
+            if not match or len(name.encode()) > MAX_KEYS_TABLE_NAME_LEN:
+                continue
+            try:
+                created = datetime.strptime(match[1], KEYS_TABLE_TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if created < cutoff:
+                Table(name, MetaData(), schema=namespace).drop(conn, checkfirst=True)
+                dropped.append(name)
     if dropped:
         logger.info("Dropped %s orphaned full load key tables older than %sh: %s",
                     len(dropped), older_than_hours, ', '.join(dropped))
@@ -140,13 +151,8 @@ class FullLoadKeys:
         self.collected = 0
         self.table = Table(self._make_name(target_table_name), MetaData(),
                            *(Column(name, type_) for name, type_ in key_columns.items()),
-                           schema=schema,
-                           prefixes=['UNLOGGED'] if engine.dialect.name == 'postgresql' else [])
+                           schema=schema)
         self._index = Index(f'ix_{self.table.name}', *(self.table.c[c] for c in key_columns))
-        # Сколько ключей собрано за прогон. Считаем в памяти, а не SELECT COUNT(*) в конце:
-        # число нужно одной строке лога, а таблица к тому моменту может быть в миллионы строк.
-        # Это ключи строк, а не объектов: у регистра в режиме набора записей их столько же,
-        # сколько записей в наборах, а не сколько регистраторов.
 
     @property
     def name(self) -> str:
@@ -159,6 +165,9 @@ class FullLoadKeys:
             # Часы БД, а не процесса: имя сравнивают со строками в базе и с таблицами других
             # процессов, а общие часы у всех — только базы.
             now = conn.scalar(select(DB_NOW_WITH_TIMEZONE))
+            if self.engine.dialect.name == 'postgresql':
+                now = now.astimezone(timezone.utc)
+                self._server_start = conn.scalar(select(func.pg_postmaster_start_time()))
         prefix = f'{KEYS_TABLE_PREFIX}{now.strftime(KEYS_TABLE_TIMESTAMP_FORMAT)}_'
         suffix = f'_{uuid.uuid4().hex[:UNIQUE_ID_LENGTH]}'
         budget = MAX_KEYS_TABLE_NAME_LEN - len(prefix) - len(suffix)
@@ -184,6 +193,17 @@ class FullLoadKeys:
         with self.engine.begin() as conn:
             conn.execute(insert(self.table), rows)
         self.collected += len(rows)
+
+    def _check_keys(self, conn):
+        # Не допускаем TRUNCATE/DELETE между сверкой и анти-join, даже при READ COMMITTED.
+        if conn.dialect.name == 'postgresql':
+            name = conn.dialect.identifier_preparer.format_table(self.table)
+            conn.execute(text(f'LOCK TABLE {name} IN SHARE MODE'))
+            if conn.scalar(select(func.pg_postmaster_start_time())) != self._server_start:
+                raise RuntimeError('PostgreSQL restarted during full load')
+        actual = conn.scalar(select(func.count()).select_from(self.table))
+        if actual != self.collected:
+            raise RuntimeError(f'Incomplete full load keys: expected {self.collected}, found {actual}')
 
     def _not_seen(self, target: Table):
         """«Строки нет среди увиденных» — анти-join по ключу."""
@@ -212,6 +232,7 @@ class FullLoadKeys:
         query = (select(*(target.c[c] for c in self.key_columns))
                  .where(and_(*self._conditions(target, started_at, mark_field, scope))))
         with self.engine.connect() as conn:
+            self._check_keys(conn)
             return [dict(row) for row in conn.execute(query).mappings()]
 
     def _conditions(self, target: Table, started_at, mark_field: str, scope) -> list:
@@ -225,7 +246,7 @@ class FullLoadKeys:
         return conditions
 
     def mark_missing(self, target: Table, started_at, mark_field: str,
-                     reset_values: dict | None = None, scope=None) -> int:
+                      reset_values: dict | None = None, scope=None, *, lease_handle=None) -> int:
         """
         Помечает строки-кандидаты (см. missing_rows) и поднимает им merged_on.
 
@@ -238,4 +259,5 @@ class FullLoadKeys:
                      .where(and_(*self._conditions(target, started_at, mark_field, scope)))
                      .values(**values))
         with self.engine.begin() as conn:
-            return conn.execute(statement).rowcount
+            self._check_keys(conn)
+            return _execute_mark(conn, statement, lease_handle)

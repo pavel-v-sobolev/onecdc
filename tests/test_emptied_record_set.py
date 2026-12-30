@@ -113,6 +113,19 @@ def test_full_load_skips_broken_set_and_saves_other_recorders(db, monkeypatch):
         assert not any(r['is_deleted_or_empty'] for r in rows.values())
 
 
+def test_identical_register_replay_moves_timestamp_for_the_whole_set(db):
+    writer = _writer(db)
+    xml = _entry(REC, _row(1, 100) + _row(2, 200))
+    writer.save(REG, _read(xml))
+    before = _rows(writer)
+    started = writer.db_now()
+    assert writer.save(REG, _read(xml), always_touch=True).updated_row_count == 2
+    assert all(row['merged_on'] > before[key]['merged_on'] for key, row in _rows(writer).items())
+    writer.save(REG, _read(_entry(REC, _row(1, 999))), full_load_started_at=started)
+    assert {key: r['Summa'] for key, r in _rows(writer).items()} == {
+        (REC[:8], 1): 100, (REC[:8], 2): 200}
+
+
 def test_resources_are_cleared_when_the_set_is_emptied_alone(db):
     w = _writer(db)
     w.save(REG, _read(_entry(REC, _row(1, 100) + _row(2, 200))))

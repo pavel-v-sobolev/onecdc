@@ -27,6 +27,7 @@ def _replicator(db, *, tracker=None):
     rep = Replicator(odata_url="http://x", odata_auth=None, exchange_name="E",
                      queue_guid=TEST_QUEUE_GUID, engine=db.engine, db_schema=db.schema,
                      tracker=tracker)
+    db.resources.callback(rep.close)
     rep.metadata.is_loaded = True
     rep.metadata[CATALOG] = MetadataObject(
         CATALOG, {"Ref_Key": "String", "Val": "String", "Date": "DateTime"},
@@ -81,6 +82,43 @@ def _rows(db, table_name):
     with db.engine.connect() as conn:
         return {r["Ref_Key"] if "Ref_Key" in r else (r["Period"], r["Sklad"]): dict(r)
                 for r in conn.execute(select(tbl)).mappings()}
+
+
+@pytest.mark.parametrize('operation', ['insert', 'update', 'mark'])
+def test_lost_token_rolls_back_in_flight_write(db, monkeypatch, operation):
+    from dbmerge import LeaseLost
+    from sqlalchemy import event
+
+    with _replicator(db) as rep:
+        rep.metadata._sync_objects([CATALOG, REGISTER])
+        rep.writer.save(CATALOG, DataObject(rep.metadata[CATALOG], [_record(Ref_Key='a', Val='old')]))
+        before = _rows(db, CATALOG)
+        rep.metadata.require_full_load(CATALOG, reason='retry')
+        rows = [] if operation == 'mark' else [_record(Ref_Key='b' if operation == 'insert' else 'a', Val='new')]
+        _pages(rep, CATALOG, monkeypatch, [rows])
+        fired = []
+
+        def expire(conn, cursor, statement, params, context, many):
+            verb = 'INSERT INTO' if operation == 'insert' else 'UPDATE'
+            if fired or not statement.startswith(verb) or f'."{CATALOG}"' not in statement.split(' ', 3)[
+                    2 if operation == 'insert' else 1]:
+                return
+            fired.append(True)
+            t = rep.tracker.table
+            with db.engine.begin() as other:
+                other.execute(t.update().where(t.c.table_name == 'lease:' + rep._full_load_handle().name)
+                              .values(heartbeat_at=text("now() - interval '1 day'")))
+
+        event.listen(db.engine, 'after_cursor_execute', expire)
+        try:
+            with rep.claim_full_load(REGISTER) as neighbour:
+                assert neighbour
+                with pytest.raises(LeaseLost):
+                    rep.full_load(CATALOG)
+        finally:
+            event.remove(db.engine, 'after_cursor_execute', expire)
+        assert fired and _rows(db, CATALOG) == before
+        assert rep.metadata.list_full_load_required() == [CATALOG]
 
 
 def test_row_gone_from_1c_is_marked(db, monkeypatch):
@@ -374,7 +412,9 @@ def test_a_disabled_marking_says_so(db, monkeypatch, caplog):
 def test_a_period_run_says_the_check_was_scoped(db, monkeypatch, caplog):
     """Выгрузка за период помечает только свой период, и низкий счёт объясняется именно этим."""
     with _first_run(db, monkeypatch) as rep:
-        # Date впервые придёт в ограниченном прогоне: нужен реестр для заказа всей истории.
+        # Имитируем таблицу до появления Date в метаданных 1С.
+        with db.engine.begin() as conn:
+            conn.exec_driver_sql(f'ALTER TABLE "{db.schema}"."{CATALOG}" DROP COLUMN "Date"')
         rep.metadata._sync_objects(list(rep.metadata))
         _pages(rep, CATALOG, monkeypatch, [[_record(Ref_Key="a", Val="1", Date="2026-05-01")]])
 
@@ -393,9 +433,9 @@ def test_a_period_run_refuses_to_mark_when_the_scope_cannot_be_built(db, monkeyp
     вся таблица. Хуже всего при пустом ответе 1С: ключей ноль, и погашено было бы всё.
     """
     rep = _first_run(db, monkeypatch)
-    # Поле Date в 1С есть (иначе resolve_field_name не пропустит), а колонки в таблице нет: ни у
-    # одной прочитанной записи значения не было, поэтому заводить её было нечему. Так выглядит
-    # таблица, которая старше поля.
+    # Поле Date в 1С есть, но таблица старше поля.
+    with db.engine.begin() as conn:
+        conn.exec_driver_sql(f'ALTER TABLE "{db.schema}"."{CATALOG}" DROP COLUMN "Date"')
     table = Table(CATALOG, MetaData(), schema=db.schema, autoload_with=db.engine)
     assert 'Date' not in table.c
     # 1С не отдала ничего — без области пометки это погасило бы всю таблицу.

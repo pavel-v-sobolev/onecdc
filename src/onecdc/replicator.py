@@ -18,19 +18,18 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import requests
-from dbmerge import mergeResult, MergeTracker
-from sqlalchemy import Engine, Integer, MetaData, Numeric, Table, and_, exists
+from dbmerge import LeaseHandle, mergeResult, MergeTracker
+from sqlalchemy import Engine, Integer, MetaData, Numeric, Table, and_
 from sqlalchemy.exc import NoSuchTableError, OperationalError
 
 from onecdc.metadata_reader import SUPPORTED_TYPES, FullLoadRequestError, MetadataReader, type_mapping
-from onecdc.common_functions import (DB_NOW_WITH_TIMEZONE, ResponseTooLargeError,
+from onecdc.common_functions import (ResponseTooLargeError,
                                      check_queue_guid, extract_error_text, format_bytes, format_duration,
                                      instance_owner, odata_datetime_value)
 from onecdc.data_reader import (DataReader, SourceTypeError, FULL_LOAD_MESSAGE_NO,
                                 IS_DELETED_OR_EMPTY_FIELD, MAX_RESPONSE_BYTES)
 from onecdc.change_reader import ChangeReader, InvalidExchangeNode
-from onecdc.full_load_claim import (CLAIM_HEARTBEAT_TTL, HEARTBEAT_FIELD,
-                                    OWNER_FIELD, FullLoadClaim)
+from onecdc.full_load_claim import FullLoadClaim
 from onecdc.name_mapper import NameMapper
 from onecdc.db_writer import DBWriter, save_order_key
 from onecdc.common_functions import check_verify_ssl
@@ -628,6 +627,7 @@ class _LoadRun:
     name: str
     log_id: int
     partial: bool
+    handle: LeaseHandle
     processed: set[str] = field(default_factory=set)
     recovery_at: datetime | None = None
     records: int = 0
@@ -708,6 +708,8 @@ class Replicator:
                 raise ValueError('tracker must be an open MergeTracker or None')
             if tracker._closing or tracker._closed.is_set():
                 raise ValueError('tracker must be an open MergeTracker')
+            if tracker.engine is not self.engine and tracker.engine.url != self.engine.url:
+                raise ValueError('tracker must use the target database for transactional full load leases')
         # Куда класть одноразовые таблицы ключей полной выгрузки (см. full_load_keys). Не задана —
         # туда же, где данные. Отдельная схема удобна тем, что в ней по определению нет ничего
         # ценного: таблицу, оставшуюся после падения процесса, там видно и не жалко удалить.
@@ -775,10 +777,6 @@ class Replicator:
         # потоку отметки не достаётся, и живой процесс теряет аренду или захват (см.
         # lease_engine). Пул один на адрес БД — им пользуются и аренды, и оба реестра.
         self._lease_engine = lease_engine(self.engine)
-        self._full_load_claim = FullLoadClaim(
-            engine, lambda: self.metadata.objects_table,
-            owner=instance_owner(self._owner_label),
-            heartbeat_engine=self._lease_engine)
         # {объект: сколько циклов подряд не разбирается} — см. _package_is_blocked.
         self._parse_failures: dict[str, int] = {}
         # Потолок размера ответа 1С (см. MAX_RESPONSE_BYTES). None — без ограничения.
@@ -794,14 +792,11 @@ class Replicator:
                                     request_timeout=self._request_timeout,
                                     verify_ssl=self._verify_ssl,
                                     max_response_bytes=self._max_response_bytes)
-        # lease_guard вшивает «объект всё ещё наш» прямо в условие записи снимка. Проверять до
-        # записи здесь мало: страница пишется минутами, и проверка успевает устареть — а условие
-        # внутри оператора проверяет СУБД в момент записи (см. DBWriter._still_ours).
         # Один контекст на весь обход, включая все окна и повторные чтения, не на поток пула.
         self._load_run = ContextVar('onecdc_load_run', default=None)
         self.writer = DBWriter(engine=self.engine, name_mapper=self.name_mapper,
                                schema=self.db_schema, temp_schema=self.db_temp_schema,
-                               lease_guard=self._full_load_lease_guard,
+                               full_load_handle=self._full_load_handle,
                                before_schema_change=self._before_schema_change,
                                type_change_log_level=(logging.INFO if self._automatic_full_load
                                                       else logging.WARNING),
@@ -843,6 +838,7 @@ class Replicator:
         self.tracker = (MergeTracker(self.engine, schema=self.db_schema)
                         if tracker is None else tracker)
         self.writer.tracker = self.tracker
+        self._full_load_claim = FullLoadClaim(self.tracker, self.metadata, self.db_schema)
 
 
     @_load_mode_tag(LOAD_MODE_CHANGES)
@@ -1126,10 +1122,9 @@ class Replicator:
         на справочники, регистры — на документы, поэтому родителей пишем раньше. Внутри группы
         исходный порядок пакета (сортировка стабильна).
         """
-        # Объекты, по которым прямо сейчас идёт снимок. Один запрос на пакет: пока снимок в
-        # полёте, его страницы могут быть старше наших данных, и no-op пакет обязан оставить
-        # след (см. DBWriter.save, always_touch).
-        claimed = self._full_load_claim.live_claims()
+        # Пока пишутся предыдущие объекты пакета, может начаться новый снимок.
+        # Положительный ответ оставляем до конца пакета, отрицательный не кэшируем.
+        claimed = set()
         batches = [*self.changes.items(), *self.changes.deletions.items()]
         for object_name, data_object in sorted(batches,
                                                key=lambda kv: save_order_key(kv[0])):
@@ -1141,6 +1136,8 @@ class Replicator:
                 _log_failure(exc, 'Cannot start CDC journal for %s (package %s)',
                              object_name, self.changes.message_no)
             try:
+                if not self._under_full_load(object_name, claimed):
+                    claimed.update(self._full_load_claim.live_claims())
                 result = self.writer.save(
                     object_name, data_object,
                     always_touch=self._under_full_load(object_name, claimed))
@@ -1297,7 +1294,7 @@ class Replicator:
         if date_field:
             date_field = self.metadata.resolve_field_name(object_name, date_field)
 
-        def load() -> int:
+        def load(handle: LeaseHandle) -> int:
             # Один старт по часам БД для пометки пропавших строк и подтверждения заказа.
             # Берём после захвата: заказы из времени ожидания обслужит этот прогон.
             registered = self.metadata.objects_table is not None
@@ -1316,7 +1313,7 @@ class Replicator:
             log = self.onecdc_replicator_log
             log_id = log.start(self._owner_label, object_name, None, LOAD_TYPE_FULL,
                                source=_source, reason=start_reason)
-            run = _LoadRun(object_name, log_id, date_from is not None or date_to is not None)
+            run = _LoadRun(object_name, log_id, date_from is not None or date_to is not None, handle)
             token = self._load_run.set(run)
             pending = False
             try:
@@ -1332,13 +1329,15 @@ class Replicator:
                         pending = self.metadata.mark_full_loaded(
                             object_name, rows_modified=rows_modified, reason=start_reason,
                             minutes=round((time.monotonic() - started) / 60, 3),
-                            started_at=started_at, owner=self._full_load_claim.owner,
+                            started_at=started_at, owner=self._full_load_claim.marker(handle),
                             initial_reason=order.full_load_request_reason,
                             recovery_at=run.recovery_at, connection=conn)
                     log.write_result(log_id, finish=True, connection=conn,
                                      skipped_entries=run.skipped_entries,
                                      mark_missing_performed=run.marking_performed,
                                      error_message=run.first_error)
+                    # Запись completed и снятие заявки откатываются вместе при потере аренды.
+                    handle.guard_progress(conn)
             except Exception as exc:
                 log.failed(log_id, exc, stopped=isinstance(exc, FullLoadStopped))
                 raise
@@ -1353,20 +1352,9 @@ class Replicator:
                 logger.info('A newer full-load request remains pending for %s', object_name)
             return rows_modified
 
-        # Захват — здесь, а не у вызывающего: занимать объект до того, как загружены
-        # метаданные, бессмысленно (реестра ещё нет, занимать негде — CDC-33), а после них это
-        # одно и то же место для всех, кто выгружает: и для фонового потока, и для расписания,
-        # и для прямого вызова из пользовательского скрипта. Одна точка захвата — одна точка
-        # освобождения.
-        if not self._full_load_claim.is_ready:
-            # Реестра нет — координировать не с кем: захватить объект не мог никто. В боевом
-            # пути сюда не попасть (метаданные выше как раз его и заводят), но молча подменять
-            # заслон на его отсутствие нельзя.
-            logger.warning("Full load of %s runs without a claim: the object registry is not "
-                           "ready", object_name)
-            return load()
-        with self._full_load_claim.hold(object_name) as claimed:
-            if not claimed:
+        # Даже без реестра OneCDC объект защищён арендой в журнале dbmerge.
+        with self._full_load_claim.hold(object_name) as handle:
+            if handle is None:
                 if not skip_if_busy:
                     raise FullLoadBusy(object_name)
                 # Не ошибка: объект прямо сейчас выгружает кто-то другой, и делать ту же работу
@@ -1374,7 +1362,7 @@ class Replicator:
                 logger.warning("Full load of %s is already running elsewhere, skipping",
                                object_name)
                 return 0
-            return load()
+            return load(handle)
 
     def _load_object(self, object_name: str, *, batch_size: int, date_field: str | None,
                      date_from, date_to, mark_missing: bool, started_at: datetime) -> int:
@@ -1614,6 +1602,7 @@ class Replicator:
                          format_bytes(reader.last_response_bytes),
                          format_duration(time.monotonic() - request_started))
             run = self._load_run.get()
+            run.handle.check()
             if reader.skipped_entries:
                 run.skipped_entries += reader.skipped_entries
                 run.incomplete_keys |= reader.incomplete_keys
@@ -1631,6 +1620,7 @@ class Replicator:
                 if result is not None and data_object.data_length:
                     self._load_run.get().processed.add(obj_name)
                 rows_modified += _rows_modified(result)
+            run.handle.check()
             total += page
             pages += 1
             self._check_not_stopping(object_name)
@@ -1957,12 +1947,14 @@ class Replicator:
             return 0
         reset_values = self._resource_reset_values(object_name, target)
 
+        handle = self._full_load_handle()
+
         def mark_missing():
             return keys.mark_missing(target, started_at, mark_field,
-                                     reset_values=reset_values, scope=scope)
+                                     reset_values=reset_values, scope=scope, lease_handle=handle)
 
         _, marked = self.tracker.exec(
-            mark_missing, destination=(target.schema, target.name), scope='full_load')
+            mark_missing, destination=(target.schema, target.name), scope='full_load', lease_handle=handle)
         logger.info("Full load of %s: missing rows checked against %s collected keys%s — "
                     "%s rows marked deleted", object_name, keys.collected,
                     '' if scope is None else ' within the loaded period', marked)
@@ -1984,6 +1976,7 @@ class Replicator:
 
         Пометка каждой части регистрируется в dbmerge отдельно, под именем её таблицы.
         """
+        handle = self._full_load_handle()
         owner_key = list(self._primary_key_columns(object_name))
         total = 0
         for part_name in self._table_parts_of(object_name):
@@ -2005,8 +1998,9 @@ class Replicator:
             mark_field = self.name_mapper.map_field_name(IS_DELETED_OR_EMPTY_FIELD, part_name)
             _, marked = self.tracker.exec(
                 lambda: mark_orphaned_table_part(
-                    self.engine, part, target, link, owner_key, started_at, mark_field),
-                destination=(part.schema, part.name), scope='full_load')
+                    self.engine, part, target, link, owner_key, started_at, mark_field,
+                    lease_handle=handle),
+                destination=(part.schema, part.name), scope='full_load', lease_handle=handle)
             if marked:
                 logger.info("Full load of %s: %s rows of %s were marked deleted — their "
                             "owner is gone from 1C", object_name, marked, part_name)
@@ -2146,28 +2140,9 @@ class Replicator:
         self._full_load_page_size[object_name] = page_size
         return page_size
 
-    def _full_load_lease_guard(self):
-        """
-        Условие «объект, который сейчас пишется снимком, всё ещё наш» — для вшивания в саму
-        запись (см. DBWriter._still_ours).
-
-        None, когда снимок не идёт: в режиме изменений guard'ов нет, а прямой вызов
-        full_load на пустой базе может идти и без реестра. Условие поэтому строится только
-        по факту захвата.
-
-        Захват объекта живёт в реестре onecdc_metadata_objects, и условие — коррелированный
-        EXISTS по нему. Дороже обычного guard'а на один подзапрос по первичному ключу небольшой
-        таблицы, и это единственный способ проверить владение В момент записи, а не до неё.
-        """
-        objects = self._full_load_claim.held_objects()
-        table = self.metadata.objects_table
-        if not objects or table is None:
-            return None
-        return exists().where(
-            table.c.object_full_name.in_(sorted(objects)),
-            table.c[OWNER_FIELD] == self._full_load_claim.owner,
-            table.c[HEARTBEAT_FIELD] >= DB_NOW_WITH_TIMEZONE
-            - timedelta(seconds=CLAIM_HEARTBEAT_TTL))
+    def _full_load_handle(self) -> LeaseHandle | None:
+        run = self._load_run.get()
+        return run.handle if run is not None else None
 
     def _full_load_tables(self, object_name: str) -> list[str]:
         """
@@ -2324,7 +2299,6 @@ class Replicator:
         with ExitStack() as cleanup:
             if self._owns_tracker:
                 cleanup.callback(self.tracker.close)
-            cleanup.callback(self._full_load_claim.close)
             cleanup.callback(self._node_lease.close)
             self._node_lease.release(self._queue_guid)
 
@@ -2347,12 +2321,11 @@ class Replicator:
         """
         if self.metadata.is_loaded:
             object_full_name = self.metadata.resolve_object_name(object_full_name)
-        claimed = self._full_load_claim.claim(object_full_name)
-        try:
-            yield claimed
-        finally:
-            if claimed:
-                self._full_load_claim.release(object_full_name)
+        if self.metadata.objects_table is None:
+            yield False
+            return
+        with self._full_load_claim.hold(object_full_name) as handle:
+            yield handle is not None
 
     def _check_not_stopping(self, object_name: str) -> None:
         """

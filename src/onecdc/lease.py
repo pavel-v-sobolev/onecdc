@@ -199,8 +199,9 @@ class Lease:
             return False
         statement = (update(table)
                      .where(table.c[self.key_field] == key,
-                            table.c[self.owner_field] == self.owner)
-                     .values(**{self.heartbeat_field: func.now()}))
+                            table.c[self.owner_field] == self.owner,
+                            table.c[self.heartbeat_field] >= func.clock_timestamp() - timedelta(seconds=self.ttl))
+                     .values(**{self.heartbeat_field: func.clock_timestamp()}))
         if conn is not None:
             return conn.execute(statement).rowcount == 1
         with self.engine.begin() as own:
@@ -244,8 +245,9 @@ class Lease:
         with self.engine.begin() as conn:
             conn.execute(update(table)
                          .where(table.c[self.key_field].in_(held),
-                                table.c[self.owner_field] == self.owner)
-                         .values(**{self.heartbeat_field: func.now()}))
+                                table.c[self.owner_field] == self.owner,
+                                table.c[self.heartbeat_field] >= func.clock_timestamp() - timedelta(seconds=self.ttl))
+                         .values(**{self.heartbeat_field: func.clock_timestamp()}))
 
     def close(self) -> None:
         """

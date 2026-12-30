@@ -14,6 +14,7 @@
 
 import os
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 import pytest
@@ -33,6 +34,7 @@ class TestDB:
 
     engine: Engine
     schema: str
+    resources: ExitStack
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +57,9 @@ def db():
     try:
         with engine.begin() as conn:
             conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-        yield TestDB(engine=engine, schema=schema)
+        # Закрываем фоновые потоки и их отдельные пулы до удаления схемы.
+        with ExitStack() as resources:
+            yield TestDB(engine=engine, schema=schema, resources=resources)
     finally:
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

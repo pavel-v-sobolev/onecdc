@@ -7,7 +7,7 @@
 
 Осталось одно, зато настоящее: одноразовая таблица ключей полной выгрузки (см. full_load_keys).
 TEMPORARY ей не годится — её пишут страницы из разных соединений пула, а читает конец прогона,
-тогда как временная таблица видна только своей сессии. Поэтому она обычная (UNLOGGED), и отдельная
+тогда как временная таблица видна только своей сессии. Поэтому она обычная (с WAL), и отдельная
 схема для неё по-прежнему полезна: в ней нет ничего ценного, и таблицу, оставшуюся после падения
 процесса, видно и не жалко удалить.
 """
@@ -122,6 +122,10 @@ def test_a_keys_table_left_by_a_killed_process_is_cleaned_up(db, temp_schema):
     with keys:
         fresh = keys.name
 
+        with db.engine.begin() as other:
+            other.execute(text("SELECT pg_advisory_xact_lock(hashtext('onecdc.tmpkeys'), hashtext(:schema))"),
+                          {'schema': temp_schema})
+            assert drop_orphaned_keys_tables(db.engine, temp_schema) == []
         dropped = drop_orphaned_keys_tables(db.engine, temp_schema)
 
         assert dropped == [old]
@@ -129,11 +133,36 @@ def test_a_keys_table_left_by_a_killed_process_is_cleaned_up(db, temp_schema):
         assert left == [fresh], 'идущий прогон трогать нельзя'
 
 
-def test_a_table_that_is_not_ours_is_left_alone(db, temp_schema):
-    """Имя не разбирается — не наше дело: лучше оставить мусор, чем снести чужое."""
-    from onecdc.full_load_keys import KEYS_TABLE_PREFIX, drop_orphaned_keys_tables
+@pytest.mark.parametrize('restart', [True, False])
+def test_keys_checked_before_marking(db, temp_schema, restart):
+    with db.engine.begin() as conn:
+        conn.execute(text(f'CREATE TABLE "{temp_schema}".facts '
+                          '(id int, merged_on timestamptz, deleted bool default false)'))
+        conn.execute(text(f'INSERT INTO "{temp_schema}".facts (id) VALUES (1)'))
+        target = Table('facts', MetaData(), schema=temp_schema, autoload_with=conn)
+        started = conn.scalar(text('SELECT now()'))
+    with FullLoadKeys(db.engine, 'facts', {'id': Integer()}, temp_schema) as keys:
+        with db.engine.connect() as conn:
+            assert conn.scalar(text('SELECT relpersistence FROM pg_class WHERE relname=:name'),
+                               {'name': keys.name}) == 'p'
+        if restart:
+            keys._server_start = None  # имитация смены postmaster даже при пустом ответе
+        else:
+            keys.add([{'id': 1}])
+            with db.engine.begin() as conn:
+                conn.execute(text(f'TRUNCATE "{temp_schema}"."{keys.name}"'))
+        for operation in (keys.missing_rows, keys.mark_missing):
+            with pytest.raises(RuntimeError, match='restarted|Incomplete full load keys'):
+                operation(target, started, 'deleted')
+        with db.engine.connect() as conn:
+            assert conn.scalar(select(target.c.deleted)) is False
 
-    strange = f'{KEYS_TABLE_PREFIX}не_время_Catalog_X'
+
+@pytest.mark.parametrize('strange', ['tmpkeys_не_время_Catalog_X', 'tmpkeysX240101120000_X_abcdef12',
+                                     'tmpkeys_240101120000_X_backup', 'tmpkeys_240101120000_X_abcdef12_more'])
+def test_a_table_that_is_not_ours_is_left_alone(db, temp_schema, strange):
+    """Имя не разбирается — не наше дело: лучше оставить мусор, чем снести чужое."""
+    from onecdc.full_load_keys import drop_orphaned_keys_tables
     with db.engine.begin() as conn:
         conn.execute(text(f'CREATE TABLE "{temp_schema}"."{strange}" (id int)'))
 

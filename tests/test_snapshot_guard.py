@@ -65,6 +65,16 @@ def test_a_noop_packet_leaves_no_trace_when_no_snapshot_is_running(db):
     assert _row(db)['merged_on'] == before
 
 
+def test_identical_replay_fences_an_older_page(db):
+    writer = _writer(db)
+    _save(writer, 'A', 1, 'v1')
+    started = writer.db_now()
+    assert _save(writer, 'A', 1, 'v1', always_touch=True).updated_row_count == 1
+    assert _row(db)['merged_on'] >= started
+    assert _save(writer, 'B', None, 'v0', started=started).updated_row_count == 0
+    assert _row(db)['Val'] == 'A'
+
+
 def test_a_noop_packet_under_a_snapshot_moves_merged_on(db):
     w = _writer(db)
     _save(w, "A", 1, "v1")
@@ -134,23 +144,20 @@ def test_a_table_part_inherits_the_claim_of_its_owner(db):
 def test_a_dead_claim_does_not_keep_the_object_in_that_mode_forever(db):
     # Иначе выгрузка, упавшая посреди прогона, оставила бы объект переписываться на каждый шумный
     # пакет навсегда. Отсекается тем же TTL, которым claim() перехватывает брошенный захват.
-    from onecdc.full_load_claim import CLAIM_HEARTBEAT_TTL, HEARTBEAT_FIELD
-
-    with fake_1c.running_server(Path(__file__).parent / "responses" / "trade_demo_8.5") as (
-            url, fake):
-        repl = Replicator(odata_url=url, odata_auth=None, exchange_name="ДляODATA",
-                          queue_guid=fake.queue_guid, engine=db.engine, db_schema=db.schema)
-        repl.metadata.get_metadata()
+    from dbmerge import LeaseLost
+    import pytest
+    with Replicator('http://fake', None, db.engine, db_schema=db.schema) as repl:
         claim = repl._full_load_claim
-        assert claim.claim('Catalog_Номенклатура')
-        assert 'Catalog_Номенклатура' in claim.live_claims()
-
-        claim.close()
-        with db.engine.begin() as conn:
-            conn.execute(claim.table.update().values(
-                **{HEARTBEAT_FIELD: text(f"now() - interval '{CLAIM_HEARTBEAT_TTL + 60} seconds'")}))
-
-        assert claim.live_claims() == set(), 'брошенный захват держит объект в режиме снимка вечно'
+        name = 'Catalog_' + 'Я' * 255
+        repl.metadata[name] = META
+        with pytest.raises(LeaseLost):
+            with claim.hold(name) as handle:
+                assert name in claim.live_claims()
+                t = repl.tracker.table
+                with db.engine.begin() as conn:
+                    conn.execute(t.update().where(t.c.table_name == 'lease:' + handle.name)
+                                 .values(heartbeat_at=text("now() - interval '1 day'")))
+                assert not claim.live_claims()
 
 
 # --- CDC-12: исчезнувший владелец уводит свои табличные части ---

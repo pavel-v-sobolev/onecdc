@@ -110,7 +110,7 @@ if args.full_load is not None:
     raise SystemExit(0)
 
 # Схема таблиц ключей полной выгрузки; по умолчанию используется схема данных.
-# Эти UNLOGGED-таблицы общие для соединений пула. Временные таблицы самого dbmerge
+# Таблицы ключей пишутся в WAL и общие для соединений пула. Временные таблицы самого dbmerge
 # создаются в сессионной схеме PostgreSQL и от DB_TEMP_SCHEMA не зависят.
 DB_TEMP_SCHEMA = os.environ.get("ONECDC_DB_TEMP_SCHEMA")
 

@@ -73,6 +73,20 @@ def test_the_holder_can_reaffirm_its_own_lease(db):
         mine.close()
 
 
+def test_expired_node_cannot_be_renewed_before_ack(db):
+    lease = _lease(db, 'stale')
+    try:
+        assert lease.acquire('node')
+        with db.engine.begin() as conn:
+            conn.execute(lease.table.update().values(
+                **{NODE_HEARTBEAT_FIELD: text("now() - interval '1 day'")}))
+        lease.heartbeat()
+        assert not lease.still_mine('node')
+        assert not lease.live_owners()
+    finally:
+        lease.close()
+
+
 def test_a_dead_holder_releases_the_subject(db):
     first, second = _lease(db, 'first'), _lease(db, 'second')
     try:
@@ -247,7 +261,7 @@ def test_the_role_ttl_is_long_enough_to_need_real_silence(db):
     # Аренда роли уходит по молчанию. При 90 секундах хватает четырёх несостоявшихся продлений
     # подряд, при 900 — нужно сорок пять. Молчать четыре такта и работать дальше — бывает;
     # молчать сорок пять — почти противоречие.
-    from onecdc.full_load_claim import CLAIM_HEARTBEAT_TTL
+    from dbmerge.tracking import HEARTBEAT_TTL as CLAIM_HEARTBEAT_TTL
     from onecdc.lease import LEASE_HEARTBEAT_PERIOD, LEASE_ROLE_TTL
 
     assert LEASE_ROLE_TTL / LEASE_HEARTBEAT_PERIOD >= 30

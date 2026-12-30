@@ -66,6 +66,56 @@ def cycle(db, monkeypatch):
         repl.close()
 
 
+def test_identical_replay_touches_parts_under_owner_lease(cycle):
+    run, rows, sent, repl = cycle
+    repl.metadata._sync_objects(list(repl.metadata))
+    xml = live(UUID(int=1))
+    run(xml, notify=False)
+    with repl.claim_full_load(OWNER) as claimed:
+        assert claimed
+        started = repl.writer.db_now()
+        run(xml)
+        assert len(rows(PART)) == 2
+        assert all(r.merged_on >= started for r in rows(PART))
+    assert sent == [511]
+
+
+def test_snapshot_starts_between_owner_and_part_writes(cycle, monkeypatch):
+    from contextlib import ExitStack
+
+    run, rows, sent, repl = cycle
+    repl.metadata._sync_objects(list(repl.metadata))
+    xml = live(UUID(int=1))
+    run(xml, notify=False)
+    save = repl.writer.save
+    with ExitStack() as stack:
+        def acquire_after_owner(name, data, **kwargs):
+            result = save(name, data, **kwargs)
+            if name == OWNER:
+                assert stack.enter_context(repl.claim_full_load(OWNER))
+                started.append(repl.writer.db_now())
+            return result
+
+        started = []
+        monkeypatch.setattr(repl.writer, 'save', acquire_after_owner)
+        run(xml)
+        assert len(started) == 1 and len(rows(PART)) == 2
+        assert all(r.merged_on >= started[0] for r in rows(PART))
+    assert sent == [511]
+
+
+def test_first_tombstone_declares_complete_schema(cycle):
+    run, rows, sent, repl = cycle
+    repl.metadata._sync_objects(list(repl.metadata))
+    key = UUID(int=1)
+    run(deleted(key))
+    assert rows(OWNER)[0].Number is None
+    run(live(key))
+    run(deleted(key))
+    assert rows(OWNER)[0].Number == '123'
+    assert rows(OWNER)[0].is_deleted_or_empty
+
+
 def test_only_deletions_replay_and_empty_feed(cycle):
     run, rows, sent, repl = cycle
     repl.metadata._sync_objects(list(repl.metadata))
