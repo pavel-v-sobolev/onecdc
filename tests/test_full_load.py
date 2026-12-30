@@ -646,7 +646,7 @@ def test_a_failed_full_load_backs_off_instead_of_retrying_every_cycle(db, monkey
     начинала чтение объекта заново через interval секунд. При устойчивой ошибке это создавало
     постоянную нагрузку на 1С, не позволяя завершить выгрузку.
     """
-    from onecdc.replicator import DEFAULT_MAX_BACKOFF, FULL_LOAD_RETRY_DELAY
+    from onecdc.replicator import FULL_LOAD_MAX_BACKOFF, FULL_LOAD_RETRY_DELAY
 
     rep = _replicator(db)
     rep.metadata._sync_objects(["Catalog_X"])
@@ -672,7 +672,7 @@ def test_a_failed_full_load_backs_off_instead_of_retrying_every_cycle(db, monkey
         rep._full_load_retry_at["Catalog_X"] = 0
         rep._dispatch_full_loads(ex)
         rep._run_full_load("Catalog_X")
-    assert rep._full_load_delay["Catalog_X"] == DEFAULT_MAX_BACKOFF
+    assert rep._full_load_delay["Catalog_X"] == FULL_LOAD_MAX_BACKOFF
 
     # Удачная выгрузка паузу снимает.
     monkeypatch.setattr(Replicator, "full_load", lambda self, name, **kw: 0)
@@ -1080,7 +1080,9 @@ def test_window_keeps_time_of_day(db, monkeypatch):
         'шаг вниз сохраняет время суток — стык окон точный'
 
 
-def test_deep_object_without_date_bounds_is_probed_and_read_through(db, monkeypatch):
+@pytest.mark.parametrize('failure', [None, ResponseTooLargeError('large bound'),
+                                     requests.HTTPError('500', response=_response(500))])
+def test_deep_object_without_date_bounds_is_probed_and_read_through(db, monkeypatch, failure):
     """
     Объект глубокий, но границ периода 1С не отдала (в первой строке не оказалось даты — см.
     read_date_bound). Раньше прогон на этом просто заканчивался: в логе «finished», в БД — ровно
@@ -1098,7 +1100,12 @@ def test_deep_object_without_date_bounds_is_probed_and_read_through(db, monkeypa
             return 10 if skip < 120 else 3  # хвостовое окно: только верхняя граница
         return 0                            # пробные окна пусты
     rep, calls = _partitioned(db, monkeypatch, rows)
-    monkeypatch.setattr(DataReader, "read_date_bound", lambda *a, **k: None)
+    def unavailable(*a, **k):
+        if failure is not None:
+            raise failure
+        return None
+
+    monkeypatch.setattr(DataReader, "read_date_bound", unavailable)
 
     rep.full_load("Document_Y", batch_size=10)
 

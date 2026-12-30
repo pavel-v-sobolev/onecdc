@@ -25,7 +25,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         if self.path.endswith('/$metadata'):
-            self.wfile.write(b'<edmx:Edmx><edmx:DataServices><Schema/></edmx:DataServices></edmx:Edmx>')
+            self.wfile.write(b'<edmx:Edmx><edmx:DataServices><Schema><EntityType Name="Catalog_X">'
+                             b'<Key><PropertyRef Name="Ref_Key"/></Key><Property Name="Ref_Key" Type="Edm.Guid"/>'
+                             b'</EntityType></Schema></edmx:DataServices></edmx:Edmx>')
         elif '/ExchangePlan_' in self.path.split('?')[0]:
             self.wfile.write(b'{"value": []}')
         else:
@@ -60,7 +62,7 @@ def test_https_verification(https, monkeypatch):
     url, cert = https
     monkeypatch.setenv('NO_PROXY', '127.0.0.1')
     metadata = MetadataReader(url, verify_ssl=cert)
-    assert metadata._fetch_and_parse_metadata() == {}
+    assert set(metadata._fetch_and_parse_metadata()) == {'Catalog_X'}
     strict = ChangeReader(url, 'E', TEST_QUEUE_GUID, metadata)
     trusted = ChangeReader(url, 'E', TEST_QUEUE_GUID, metadata, verify_ssl=cert)
     assert trusted.read_nodes() == []

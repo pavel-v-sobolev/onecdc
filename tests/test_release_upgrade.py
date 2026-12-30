@@ -72,7 +72,14 @@ def _restore(db, version):
                 ('Catalog_Pending', now(), 'full', now()),
                 ('Catalog_Pending', now(), 'changes', NULL);
         ''')
-        if version in ('2.4.0', '2.4.1'):
+        if version == '2.5.0':
+            conn.exec_driver_sql("""UPDATE onecdc_metadata_objects SET received_via_cdc =
+                (object_full_name = 'Catalog_Pending')""")
+            conn.execute(text("""INSERT INTO onecdc_exchange_nodes
+                (queue_guid, exchange_name, reader_owner, reader_heartbeat_at) VALUES
+                (:guid, 'Test', 'old-reader', now()), ('other', 'Other', NULL, NULL)"""),
+                {'guid': TEST_QUEUE_GUID})
+        if version in ('2.4.0', '2.4.1', '2.5.0'):
             conn.exec_driver_sql("""UPDATE onecdc_replicator_log SET status =
                 CASE WHEN finished_at IS NULL THEN 'failed' ELSE 'completed' END,
                 finished_at = now() WHERE type IS NOT NULL""")
@@ -82,7 +89,7 @@ def _restore(db, version):
                                 "WHERE object_full_name = 'Catalog_Loaded'"))
 
 
-@pytest.mark.parametrize('version', ['0.2.1', '1.2.0', '2.1.0', '2.2.0', '2.3.2', '2.4.0', '2.4.1'])
+@pytest.mark.parametrize('version', ['0.2.1', '1.2.0', '2.1.0', '2.2.0', '2.3.2', '2.4.0', '2.4.1', '2.5.0'])
 def test_direct_upgrade(db, fresh, version):
     loaded_at = _restore(db, version)
     expected = {'Catalog_Queued'}
@@ -96,6 +103,16 @@ def test_direct_upgrade(db, fresh, version):
             assert rep.metadata.was_fully_loaded('Catalog_Loaded')
             t = rep.metadata.objects_table
             log = rep.onecdc_replicator_log
+            if version == '2.5.0':
+                assert rep._claim_node()
+                if not attempt:
+                    rep._progress.prepare(rep._node_handle, 18, {'bad': 'invalid'}, set(), 3)
+                with db.engine.connect() as conn:
+                    rows = conn.execute(select(rep._progress.table)).mappings()
+                    nodes = {row.queue_guid: row for row in rows}
+                assert nodes['other'].exchange_name == 'Other' and nodes['other'].state is None
+                assert nodes[TEST_QUEUE_GUID].parse_failures == {'bad': 1}
+                assert nodes[TEST_QUEUE_GUID].pending_message_no == 18
             if not attempt:
                 log_id = log.start('Test', 'Catalog_Queued', 17, 'changes')
                 log.write_result(log_id, finish=True)
@@ -111,9 +128,13 @@ def test_direct_upgrade(db, fresh, version):
             # Устаревшие таблицы обработчиков могут остаться, но ничего не должно недоставать.
             assert not (missing := required - actual[kind]), (kind, missing)
         assert not any(c[1] == 'pending_cdc_message' for c in actual['columns'])
+        assert not any(c[0] == 'onecdc_cdc_progress' or
+                       (c[0] == 'onecdc_exchange_nodes' and c[1] in ('reader_owner', 'reader_heartbeat_at'))
+                       for c in actual['columns'])
         assert set(state) == set(OBJECTS)
         assert {name for name, row in state.items() if row.received_via_cdc} == (
-            set(OBJECTS) if version == '2.4.0' else {'Catalog_Loaded'})
+            set(OBJECTS) if version == '2.4.0' else
+            {'Catalog_Pending'} if version == '2.5.0' else {'Catalog_Loaded'})
         assert state['Catalog_Loaded'].last_full_load_dt == loaded_at
         if version == '2.4.0':
             assert state['Catalog_Pending'].full_load_requested_at is not None
@@ -122,3 +143,16 @@ def test_direct_upgrade(db, fresh, version):
             first = actual, state
         else:
             assert (actual, state) == first
+
+
+@pytest.mark.parametrize('missing', ['reader_owner', 'reader_heartbeat_at'])
+def test_partial_node_upgrade(db, missing):
+    _restore(db, '2.5.0')
+    with db.engine.begin() as conn:
+        conn.exec_driver_sql(f'ALTER TABLE "{db.schema}".onecdc_exchange_nodes DROP COLUMN {missing}')
+    with _open(db.engine, db.schema) as rep:
+        assert rep._claim_node()
+    columns = {name for table, name, *_ in _structure(db.engine, db.schema)['columns']
+               if table == 'onecdc_exchange_nodes'}
+    assert not columns.intersection({'reader_owner', 'reader_heartbeat_at'})
+    assert {'pending_message_no', 'parse_failures', 'pending_skips'} <= columns

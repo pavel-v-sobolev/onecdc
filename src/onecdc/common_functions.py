@@ -11,7 +11,6 @@ import base64
 import json
 import os
 import re
-import socket
 import uuid
 
 from datetime import date, datetime
@@ -158,25 +157,6 @@ def truncate_to_bytes(name: str, max_bytes: int) -> str:
         return name
     return encoded[:max_bytes].decode('utf-8', errors='ignore')
 
-
-# Максимальное время ожидания потока отметки живости при close() для Lease (аренда узла
-# обмена) и FullLoadClaim (захват объекта под полную выгрузку).
-#
-# Обычно поток просыпается сразу после установки флага остановки; если он уже выполняет запрос,
-# close() ждёт не дольше этого срока. Ограничение не отменяет сам запрос, а не даёт его зависанию
-# задержать остановку процесса.
-HEARTBEAT_JOIN_TIMEOUT = 30.0
-
-
-def instance_owner(name: str) -> str:
-    """
-    Сформировать идентификатор владельца: <name>:<хост>:<pid>:<случайный суффикс>.
-
-    Идентификатор различает экземпляры аренды и реестров между процессами и после
-    перезапуска. Одного имени плана обмена недостаточно: несколько процессов могут
-    работать с тем же планом. Хост и PID позволяют определить владельца по записи в БД.
-    """
-    return f'{name}:{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}'
 
 # Текущее время БД как момент времени. Служебные отметки хранятся в timestamptz; без приведения
 # SQLAlchemy получает от драйвера datetime с часовым поясом, и сравнения остаются timezone-aware.
@@ -396,6 +376,9 @@ def read_within_limit(response, limit: int | None, context: str) -> bytes:
     return b''.join(chunks)
 
 
+MAX_RESPONSE_BYTES = 512 * 1024 * 1024
+
+
 class ODataFormatError(ValueError):
     """
     Успешный HTTP-ответ не содержит ожидаемых данных OData.
@@ -405,7 +388,31 @@ class ODataFormatError(ValueError):
     """
 
 
-def parse_odata(body: str, root: str, context: str, force_list: tuple = ()) -> Any:
+_ATOM_NS = 'http://www.w3.org/2005/Atom'
+_FEED_FIELDS = {'entry', 'id', 'link', 'title', 'updated', 'subtitle', 'author', 'category',
+                'contributor', 'generator', 'icon', 'logo', 'rights', 'm:count'}
+_ATOM_FIELDS = _FEED_FIELDS | {'feed', 'content'}
+
+
+def _atom_field(path, key, value):
+    # Нормализуем до force_list, чтобы не потерять порядок в смешанных ответах.
+    prefix, sep, local = key.partition(':')
+    if key == 'feed' and len(path) == 1 and (path[0][1] or {}).get('xmlns', _ATOM_NS) != _ATOM_NS:
+        raise ODataFormatError('Unexpected Atom feed namespace')
+    if sep and not key.startswith('@') and len(path) <= 3 and local in _ATOM_FIELDS:
+        attr = 'xmlns:' + prefix
+        namespace = next((attrs[attr] for _, attrs in reversed(path) if attrs and attr in attrs), None)
+        if namespace != _ATOM_NS:
+            raise ODataFormatError(f'Unexpected namespace for {key}')
+        key = local
+    # Отступы между дочерними элементами — не значение строкового реквизита.
+    if isinstance(value, dict) and '#text' in value and not value['#text'].strip():
+        if any(not k.startswith(('@', '#')) for k in value) or not key.startswith('d:'):
+            del value['#text']
+    return key, value
+
+
+def parse_odata(body: str | bytes, root: str, context: str, force_list: tuple = ()) -> Any:
     """
     Разобрать XML и вернуть содержимое ожидаемого корня feed, entry или d:Result.
 
@@ -415,7 +422,9 @@ def parse_odata(body: str, root: str, context: str, force_list: tuple = ()) -> A
     и пометить все его строки отсутствующими. force_list передаётся в xmltodict.parse.
     """
     try:
-        parsed = xmltodict.parse(body, force_list=force_list)
+        atom = root in ('feed', 'entry')
+        parsed = xmltodict.parse(body, force_list=force_list, strip_whitespace=not atom,
+                                 postprocessor=_atom_field if atom else None)
     except ExpatError as exc:
         raise ODataFormatError(
             f'{context}: response is not XML at all ({exc}); '
@@ -424,7 +433,17 @@ def parse_odata(body: str, root: str, context: str, force_list: tuple = ()) -> A
         raise ODataFormatError(
             f'{context}: response has no <{root}> — this is not an OData answer, and it must not '
             f'be read as "no data"; body starts with {body[:120]!r}')
-    return parsed[root]
+    result = parsed[root]
+    if root == 'feed':
+        if isinstance(result, str) and not result.strip():
+            return None
+        if result is not None and (not isinstance(result, dict) or result.get('#text')):
+            raise ODataFormatError(f'{context}: unexpected Atom feed content')
+        for field in result or ():
+            if (not field.startswith('@') and field not in _FEED_FIELDS
+                    and field.split(':')[-1] != 'deleted-entry'):
+                raise ODataFormatError(f'{context}: unexpected Atom feed child {field}')
+    return result
 
 
 def raise_for_status(response: requests.Response, context: str = '') -> None:
@@ -437,10 +456,21 @@ def raise_for_status(response: requests.Response, context: str = '') -> None:
     if response.ok:
         return
 
+    excerpt = bytearray()
+    try:
+        for chunk in response.iter_content(chunk_size=8192):
+            excerpt.extend(chunk[:8192 - len(excerpt)])
+            if len(excerpt) == 8192:
+                break
+    finally:
+        response.close()
+    detail = extract_error_text(excerpt.decode(response.encoding or 'utf-8', errors='replace'))
     message = (f'1C request failed: {response.status_code} {response.reason} '
-               f'for {context or response.url}: {extract_error_text(response.text)}')
+               f'for {context or response.url}: {detail}')
     logger.error(message)
-    raise requests.HTTPError(message, response=response)
+    error = requests.HTTPError(message, response=response)
+    error.odata_detail = detail
+    raise error
 
 def parse_object_full_name(object_full_name):
     """

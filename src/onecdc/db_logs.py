@@ -18,8 +18,9 @@ from datetime import timedelta
 
 from dbmerge import mergeResult
 
-from sqlalchemy import (Boolean, Column, DateTime, Engine, Index, Integer, MetaData, String,
+from sqlalchemy import (BigInteger, Boolean, Column, DateTime, Engine, Index, Integer, MetaData, String,
                         Table, func, insert, inspect, select, text, update, schema, Numeric)
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.exc import DatabaseError
 
 from onecdc.common_functions import DB_NOW_WITH_TIMEZONE, POSTGRES_MAX_IDENTIFIER
@@ -136,7 +137,7 @@ def add_missing_columns(engine: Engine, table: Table) -> tuple[set[str], set[str
     with engine.begin() as conn:
         for column in missing:
             conn.execute(text(f'ALTER TABLE {compiler.preparer.format_table(table)} '
-                              f'ADD COLUMN {compiler.get_column_specification(column)}'))
+                              f'ADD COLUMN IF NOT EXISTS {compiler.get_column_specification(column)}'))
     logger.info("Added columns to %s: %s", table.name, ', '.join(c.name for c in missing))
     return existing, {column.name for column in missing}
 
@@ -356,23 +357,43 @@ def create_index_if_absent(engine: Engine, index: Index, table_name: str,
 
 
 EXCHANGE_NODES = "onecdc_exchange_nodes"
-# Аренда узла обмена: имена колонок вынесены, потому что по ним работает общий Lease.
-NODE_KEY_FIELD = 'queue_guid'
-NODE_OWNER_FIELD = 'reader_owner'
-NODE_HEARTBEAT_FIELD = 'reader_heartbeat_at'
 
 
 def exchange_nodes_table(metadata: MetaData, schema_name: str | None) -> Table:
-    """Описать таблицу аренды узлов обмена; ключ — queue_guid, имя плана служит для диагностики."""
+    """Постоянное состояние доставки. Аренда хранится отдельно в dbmerge."""
     return Table(
         EXCHANGE_NODES, metadata,
-        Column(NODE_KEY_FIELD, String(64), primary_key=True),
+        Column('queue_guid', String(64), primary_key=True),
         # Только чтобы строка читалась глазами: ключ и так уникален.
         Column("exchange_name", String(255)),
-        Column(NODE_OWNER_FIELD, String(255)),
-        Column(NODE_HEARTBEAT_FIELD, DateTime(timezone=True)),
+        Column('last_confirmed_message_no', BigInteger),
+        Column('last_confirmed_at', DateTime(timezone=True)),
+        Column('pending_message_no', BigInteger),
+        Column('pending_since', DateTime(timezone=True)),
+        Column('consecutive_failures', BigInteger),
+        Column('last_error_at', DateTime(timezone=True)),
+        Column('last_error_type', String),
+        Column('state', String),
+        Column('parse_failures', JSONB),
+        Column('pending_skips', JSONB),
+        Column('last_loss_message_no', BigInteger),
+        Column('last_loss_objects', JSONB),
         schema=schema_name,
     )
+
+
+def prepare_exchange_nodes(engine, schema_name, queue_guid, exchange_name) -> Table:
+    table = exchange_nodes_table(MetaData(), schema_name)
+    existing, _ = create_table_if_absent(engine, table)
+    with engine.begin() as conn:
+        if existing.intersection({'reader_owner', 'reader_heartbeat_at'}):
+            name = conn.dialect.identifier_preparer.format_table(table)
+            conn.execute(text(f'ALTER TABLE {name} DROP COLUMN IF EXISTS reader_owner, '
+                              'DROP COLUMN IF EXISTS reader_heartbeat_at'))
+        if queue_guid:
+            conn.execute(pg_insert(table).values(queue_guid=queue_guid, exchange_name=exchange_name)
+                         .on_conflict_do_nothing(index_elements=['queue_guid']))
+    return table
 
 
 def _onecdc_replicator_log_table(metadata: MetaData, schema_name: str | None) -> Table:
@@ -380,6 +401,7 @@ def _onecdc_replicator_log_table(metadata: MetaData, schema_name: str | None) ->
         REPLICATOR_LOG, metadata,
         Column("id", Integer, primary_key=True, autoincrement=True),
         Column("exchange", String),
+        Column('queue_guid', String(64)),
         Column("object", String),
         Column("type", String),
         Column("message_no", Integer),
@@ -480,14 +502,23 @@ class ReplicatorLog:
                         self.retention_days, REPLICATOR_LOG)
         return removed
 
+    def record_loss(self, exchange, queue_guid, message_no, objects):
+        """Одна завершённая строка на пропущенное имя, только после подтверждения."""
+        self.cleanup_if_due()
+        with self.engine.begin() as conn:
+            conn.execute(insert(self.table).values(
+                exchange=exchange, queue_guid=queue_guid, message_no=message_no,
+                type='cdc_loss', status='lost', started_at=func.now(), finished_at=func.now()),
+                [{'object': name} for name in objects])
+
     def start(self, exchange: str, obj: str, message_no: int | None, load_type: str,
-              *, source: str | None = None, reason: str | None = None) -> int:
+              *, source: str | None = None, reason: str | None = None, queue_guid=None) -> int:
         """Открыть запись журнала с нулевыми счётчиками и вернуть её идентификатор."""
         self.cleanup_if_due()
         # Счётчики стартуют с нуля — их наращивает write_result (col = col + n) по мере сохранений.
         with self.engine.begin() as conn:
             res = conn.execute(insert(self.table).values(
-                exchange=exchange, object=obj, type=load_type, message_no=message_no,
+                exchange=exchange, queue_guid=queue_guid, object=obj, type=load_type, message_no=message_no,
                 started_at=func.now(), status='running', full_load_source=source,
                 full_load_reason=reason,
                 inserted_row_count=0, updated_row_count=0, deleted_row_count=0, total_time=0))

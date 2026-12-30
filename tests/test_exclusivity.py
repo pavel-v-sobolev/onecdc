@@ -16,23 +16,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from sqlalchemy import MetaData, text
+from dbmerge import Lease, LeaseLost, MergeTracker
+from sqlalchemy import select, text
 
 import fake_1c
+from conftest import TEST_DB_URL, TEST_QUEUE_GUID
 from onecdc import Replicator
-from onecdc.db_logs import (NODE_HEARTBEAT_FIELD, NODE_KEY_FIELD, NODE_OWNER_FIELD,
-                            create_table_if_absent, exchange_nodes_table)
-from onecdc.lease import LEASE_ROLE_TTL, Lease
+from onecdc.replicator import LEASE_HEARTBEAT_PERIOD, LEASE_ROLE_TTL
 
 
 def _lease(db, owner: str) -> Lease:
-    table = exchange_nodes_table(MetaData(), db.schema)
-    create_table_if_absent(db.engine, table)
-    lease = Lease(db.engine, lambda: table, owner, subject='test',
-                  key_field=NODE_KEY_FIELD, owner_field=NODE_OWNER_FIELD,
-                  heartbeat_field=NODE_HEARTBEAT_FIELD)
-    lease.ensure_row('node')
-    return lease
+    tracker = MergeTracker(db.engine, schema=db.schema)
+    try:
+        lease = Lease(db.engine, tracker.table, owner, ttl=LEASE_ROLE_TTL,
+                      period=LEASE_HEARTBEAT_PERIOD)
+        lease.ensure('node')
+        return lease
+    finally:
+        tracker.close()
 
 
 # --- Сам механизм аренды ---
@@ -61,16 +62,19 @@ def test_only_one_of_many_wins(db):
     assert len(winners) == 1, f'предмет достался нескольким: {winners}'
 
 
-def test_the_holder_can_reaffirm_its_own_lease(db):
-    # Держатель переподтверждает аренду на каждой итерации: без этой ветки в предикате он терял бы
-    # предмет сам у себя на втором же проходе.
-    mine = _lease(db, 'mine')
-    try:
-        assert mine.acquire('node')
-        assert mine.acquire('node')
-        assert mine.acquire('node')
-    finally:
-        mine.close()
+def test_old_token_cannot_commit_after_reacquisition(db):
+    with Replicator('http://fake/odata', None, engine=db.engine, db_schema=db.schema,
+                    exchange_name='Test', queue_guid=TEST_QUEUE_GUID) as rep:
+        assert rep._claim_node()
+        first = rep._node_handle
+        rep._progress.prepare(first, 17, {}, {'bad'}, 3)
+        rep._release_node()
+        assert rep._claim_node() and rep._node_handle.token != first.token
+        with pytest.raises(LeaseLost):
+            rep._progress.confirmed(first, 17)
+        with db.engine.connect() as conn:
+            row = conn.execute(select(rep._progress.table)).one()
+        assert row.state == 'CONFIRMATION_UNKNOWN' and row.pending_skips == ['bad']
 
 
 def test_expired_node_cannot_be_renewed_before_ack(db):
@@ -79,10 +83,10 @@ def test_expired_node_cannot_be_renewed_before_ack(db):
         assert lease.acquire('node')
         with db.engine.begin() as conn:
             conn.execute(lease.table.update().values(
-                **{NODE_HEARTBEAT_FIELD: text("now() - interval '1 day'")}))
+                **{'heartbeat_at': text("now() - interval '1 day'")}))
         lease.heartbeat()
         assert not lease.still_mine('node')
-        assert not lease.live_owners()
+        assert not lease.renew('node')
     finally:
         lease.close()
 
@@ -93,14 +97,15 @@ def test_a_dead_holder_releases_the_subject(db):
         assert first.acquire('node')
         assert not second.acquire('node'), 'живого владельца перебивать нельзя'
 
-        first.close()       # процесс исчез — отметку живости больше никто не продлевает
+        # Имитируем аварию без release: последняя отметка старше TTL.
         with db.engine.begin() as conn:
             conn.execute(first.table.update().values(
-                **{NODE_HEARTBEAT_FIELD: text(
+                **{'heartbeat_at': text(
                     f"now() - interval '{LEASE_ROLE_TTL + 60} seconds'")}))
 
         assert second.acquire('node'), 'брошенный предмет должен достаться следующему'
     finally:
+        first.close()
         second.close()
 
 
@@ -123,7 +128,7 @@ def test_still_mine_tells_a_takeover_apart(db):
         assert mine.still_mine('node')
 
         with db.engine.begin() as conn:
-            conn.execute(mine.table.update().values(**{NODE_OWNER_FIELD: 'other'}))
+            conn.execute(mine.table.update().values(**{'owner': 'other'}))
 
         assert not mine.still_mine('node'), \
             'перехват обязан быть виден до необратимого действия, а не после'
@@ -147,11 +152,12 @@ def test_the_second_replicator_does_not_read_the_same_node(db):
         try:
             assert not second._claim_node()
         finally:
-            first._node_lease.release(fake.queue_guid)
+            first._release_node()
 
         # Цикл первого закончился — узел свободен, и следующий цикл берёт тот, кто успел.
         assert second._claim_node()
-        second._node_lease.release(fake.queue_guid)
+        second.close()
+        first.close()
 
 
 def test_the_second_replicator_survives_the_cycle_it_skipped(db):
@@ -194,12 +200,23 @@ def test_a_package_is_not_confirmed_after_a_takeover(db, monkeypatch):
             url, fake):
         repl = Replicator(odata_url=url, odata_auth=None, exchange_name="ДляODATA",
                           queue_guid=fake.queue_guid, engine=db.engine, db_schema=db.schema)
-        # Узел перехватили, пока пакет сохранялся.
-        monkeypatch.setattr(repl._node_lease, 'still_mine', lambda *a, **kw: False)
+        # После проверки чтения и записи данных захват сменился, даже при том же owner.
+        save = repl._save_changes
+        t = repl.tracker.table
 
-        repl.run_once()
+        def takeover():
+            save()
+            with db.engine.begin() as conn:
+                conn.execute(t.update().where(t.c.table_name == Lease.key(repl._node_resource))
+                             .values(scope='new-token'))
 
-        assert fake.received_no == 0, 'пакет подтверждён процессом, потерявшим узел'
+        monkeypatch.setattr(repl, '_save_changes', takeover)
+        with repl:
+            repl.run_once()
+            assert fake.received_no == 0, 'пакет подтверждён процессом, потерявшим узел'
+            with db.engine.connect() as conn:
+                assert conn.execute(select(repl._progress.table.c.state)).scalar_one() is None
+                assert conn.scalar(select(t.c.owner).where(t.c.scope == 'new-token')) == repl.tracker.owner
 
 
 def test_a_package_is_confirmed_while_the_node_is_ours(db):
@@ -222,23 +239,17 @@ def test_a_stricter_isolation_level_does_not_break_the_claim(db, level):
     """
     from sqlalchemy import create_engine
 
-    from conftest import TEST_DB_URL
-
     engine = create_engine(TEST_DB_URL, isolation_level=level)
-    table = exchange_nodes_table(MetaData(), db.schema)
-    create_table_if_absent(db.engine, table)
-    leases = [Lease(engine, lambda: table, f'p{i}', subject='test',
-                    key_field=NODE_KEY_FIELD, owner_field=NODE_OWNER_FIELD,
-                    heartbeat_field=NODE_HEARTBEAT_FIELD) for i in range(4)]
-    leases[0].ensure_row('node')
+    leases = [Replicator('http://fake/odata', None, engine=engine, db_schema=db.schema,
+                         exchange_name='Test', queue_guid=TEST_QUEUE_GUID) for _ in range(4)]
     barrier = threading.Barrier(len(leases))
     winners, errors = [], []
 
     def run(lease):
         barrier.wait()
         try:
-            if lease.acquire('node'):
-                winners.append(lease.owner)
+            if lease._claim_node():
+                winners.append(lease.tracker.owner)
         except Exception as exc:      # noqa: BLE001 — ровно это и проверяем
             errors.append(type(exc).__name__)
 
@@ -249,6 +260,11 @@ def test_a_stricter_isolation_level_does_not_break_the_claim(db, level):
         thread.join()
     for lease in leases:
         lease.close()
+    with Replicator('http://fake/odata/standard.odata', None, engine=engine, db_schema=db.schema,
+                    exchange_name='Test', queue_guid=TEST_QUEUE_GUID) as next_reader:
+        assert next_reader._claim_node()
+        with engine.connect() as conn:
+            assert conn.get_isolation_level() == level.replace('_', ' ')
     engine.dispose()
 
     assert len(winners) == 1
@@ -262,7 +278,6 @@ def test_the_role_ttl_is_long_enough_to_need_real_silence(db):
     # подряд, при 900 — нужно сорок пять. Молчать четыре такта и работать дальше — бывает;
     # молчать сорок пять — почти противоречие.
     from dbmerge.tracking import HEARTBEAT_TTL as CLAIM_HEARTBEAT_TTL
-    from onecdc.lease import LEASE_HEARTBEAT_PERIOD, LEASE_ROLE_TTL
 
     assert LEASE_ROLE_TTL / LEASE_HEARTBEAT_PERIOD >= 30
     # А у объекта под выгрузкой срок остаётся коротким: это единица работы, а не роль, и упавшая
@@ -275,7 +290,6 @@ def test_confirming_a_package_cannot_outlive_the_lease():
     # Для подтверждения это опасно: запрос, провисевший дольше аренды, применится уже тогда,
     # когда узлом владеет другой — причём без всякого замирания, просто от медленного ответа.
     from onecdc.change_reader import NOTIFY_TIMEOUT
-    from onecdc.lease import LEASE_ROLE_TTL
     from onecdc.metadata_reader import DEFAULT_REQUEST_TIMEOUT
 
     assert max(NOTIFY_TIMEOUT) < LEASE_ROLE_TTL, 'подтверждение может пережить аренду'
@@ -294,8 +308,11 @@ def test_the_node_lease_is_held_across_cycles_inside_the_loop(db):
         try:
             first._keep_node_lease = True       # так его выставляет run_forever
             first.run_once()
+            token = first._node_handle.token
+            first.run_once()
+            assert first._node_handle.token == token
 
-            assert first._node_lease.still_mine(fake.queue_guid), 'узел отпущен между циклами'
+            assert first._node_lease.still_mine(first._node_resource), 'узел отпущен между циклами'
             assert not second._claim_node(), 'сосед перехватил узел между циклами'
 
             first.close()
@@ -315,11 +332,17 @@ def test_a_lost_lease_after_confirming_is_reported(db, monkeypatch, caplog):
         repl = Replicator(odata_url=url, odata_auth=None, exchange_name="ДляODATA",
                           queue_guid=fake.queue_guid, engine=db.engine, db_schema=db.schema)
         try:
-            # Проверок три: после чтения пакета, перед подтверждением и после него. Аренда
-            # уходит ровно в последнем зазоре — том, который предотвратить уже нельзя.
-            answers = iter([True, True, False])
-            monkeypatch.setattr(repl._node_lease, 'still_mine',
-                                lambda *a, **kw: next(answers, False))
+            # Перехват после успешного HTTP, до записи прогресса.
+            notify = repl.changes.notify_changes_received
+
+            def takeover():
+                notify()
+                t = repl.tracker.table
+                with db.engine.begin() as conn:
+                    conn.execute(t.update().where(t.c.table_name == Lease.key(repl._node_resource))
+                                 .values(owner='other'))
+
+            monkeypatch.setattr(repl.changes, 'notify_changes_received', takeover)
             with caplog.at_level(logging.ERROR):
                 repl.run_once()
 

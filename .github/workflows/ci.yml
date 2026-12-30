@@ -44,8 +44,8 @@ jobs:
         run: uv run pytest -q tests/test_configuration_update.py
         env:
           ONECDC_TEST_DB_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/onecdc
-      - name: Direct upgrades from released PostgreSQL schemas
-        run: uv run pytest -v tests/test_release_upgrade.py
+      - name: Direct PostgreSQL upgrades through v2.5.0 and idempotent restart
+        run: uv run --locked pytest -v tests/test_release_upgrade.py
         env:
           ONECDC_TEST_DB_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/onecdc
       - run: uv run pytest -q --ignore=tests/test_configuration_update.py --ignore=tests/test_release_upgrade.py

@@ -4,7 +4,7 @@ from urllib.parse import quote
 
 import pytest
 from requests import Response
-from sqlalchemy import MetaData, Table, select
+from sqlalchemy import MetaData, Table, select, text
 
 from onecdc import Replicator
 from onecdc.common_functions import ODataFormatError
@@ -64,6 +64,116 @@ def cycle(db, monkeypatch):
         yield run, rows, sent, repl
     finally:
         repl.close()
+
+
+def test_debug_polls_and_new_message_do_not_inherit_attempts(cycle, monkeypatch):
+    run, _, sent, repl = cycle
+    for _ in range(3):
+        run(deleted('bad'), notify=False)
+    with repl.engine.connect() as conn:
+        row = conn.execute(select(repl._progress.table)).one()
+        assert row.state is None and row.pending_since is None and row.parse_failures is None
+    run(deleted('bad'))
+    run(deleted('bad'))
+    assert repl._parse_failures == {'<deleted-entry>': 2}
+    monkeypatch.setattr(repl.changes, 'get_last_received_no', lambda: 511)
+    run(deleted('bad'))
+    assert not sent and repl._parse_failures == {'<deleted-entry>': 1}
+
+
+def test_new_failure_blocks_ack_even_after_three_cycles(cycle, caplog):
+    run, _, sent, repl = cycle
+    run(deleted('bad'))
+    run(deleted('bad'))
+    run(deleted('bad') + '<entry/>')
+    assert not sent and 'CHANGES LOST' not in caplog.text
+    assert repl._parse_failures == {'<deleted-entry>': 3, '<entry>': 1}
+    assert 'CDC STALLED' in caplog.text
+    run('<entry/>')
+    assert not sent and repl._parse_failures == {'<entry>': 2}
+    run('<entry/>')
+    assert sent == [511]
+
+
+def test_unknown_ack_is_reconciled_without_early_loss(cycle, monkeypatch, caplog):
+    run, _, sent, repl = cycle
+    table = repl._progress.table
+
+    def status():
+        with repl.engine.connect() as conn:
+            return conn.execute(select(table)).mappings().one()
+
+    def timeout():
+        raise TimeoutError('no reply')
+
+    monkeypatch.setattr(repl.changes, 'notify_changes_received', timeout)
+    run(deleted('bad'))
+    run(deleted('bad'))
+    with pytest.raises(TimeoutError):
+        run(deleted('bad'))
+    assert not sent and 'CHANGES LOST' not in caplog.text
+    assert status().state == 'CONFIRMATION_UNKNOWN'
+    log = repl.onecdc_replicator_log.table
+    losses = select(log).where(log.c.type == 'cdc_loss')
+    with repl.engine.connect() as conn:
+        assert not conn.execute(losses).all()
+    monkeypatch.setattr(repl.changes, 'get_last_received_no', lambda: 511)
+    run('')
+    run('')
+    assert status().last_loss_message_no == status().last_confirmed_message_no == 511
+    assert status().last_loss_objects == ['<deleted-entry>']
+    assert not status().pending_since and status().consecutive_failures == 0
+    assert caplog.text.count('CHANGES LOST') == 1
+    with repl.engine.connect() as conn:
+        loss = conn.execute(losses).one()
+    assert (loss.queue_guid, loss.message_no, loss.object) == (repl._queue_guid, 511, '<deleted-entry>')
+    assert loss.finished_at and loss.status == 'lost'
+    with repl.engine.begin() as conn:
+        conn.execute(log.update().where(log.c.id == loss.id).values(
+            started_at=text("now() - interval '60 days'")))
+    assert repl.onecdc_replicator_log.cleanup() == 1
+    assert status().last_loss_objects == ['<deleted-entry>']
+
+
+def test_loss_journal_failure_does_not_undo_confirmation(cycle, monkeypatch):
+    run, _, sent, repl = cycle
+
+    def broken(*args):
+        raise RuntimeError('journal unavailable')
+
+    monkeypatch.setattr(repl.onecdc_replicator_log, 'record_loss', broken)
+    for _ in range(3):
+        run(deleted('bad'))
+    with repl.engine.connect() as conn:
+        row = conn.execute(select(repl._progress.table)).one()
+    assert sent and row.state == 'CONFIRMED' and row.last_loss_objects == ['<deleted-entry>']
+
+
+def test_bad_part_preserves_old_rows_and_accepts_siblings(cycle):
+    run, rows, sent, repl = cycle
+    run(live(REF), notify=False)
+    pk = {'Ref_Key': 'Guid', 'LineNumber': 'Int64'}
+    for suffix in ('Before', 'After'):
+        name = OWNER + '_' + suffix
+        repl.metadata[name] = MetadataObject(name, pk.copy(), pk, object_key=['Ref_Key'], is_table_part=True)
+    xml = live(REF)
+    part = xml[xml.index('<d:Data '):xml.index('</d:Data>') + len('</d:Data>')]
+    run(xml.replace(part, part.replace('Data', 'Before') + '<d:Data>broken</d:Data>' + part.replace('Data', 'After')))
+    assert not sent and set(repl.changes.failed_objects) == {PART}
+    assert len(rows(OWNER + '_Before')) == len(rows(OWNER + '_After')) == 2
+    assert len(rows(PART)) == 2 and not any(r.is_deleted_or_empty for r in rows(PART))
+
+
+def test_internal_parser_error_is_not_a_bad_entry(cycle, monkeypatch):
+    run, _, sent, repl = cycle
+
+    def bug(*args):
+        raise ValueError('unexpected internal error')
+
+    monkeypatch.setattr(repl.changes, '_get_entity_records', bug)
+    with pytest.raises(ValueError, match='internal error'):
+        run(live(REF))
+    assert not sent and not repl._parse_failures
 
 
 def test_identical_replay_touches_parts_under_owner_lease(cycle):
@@ -166,7 +276,7 @@ def test_tombstone_uses_response_snapshot_for_parts(cycle, monkeypatch):
     assert sent == [511] and rows(PART)[0].Ref_Key == REF
 
 
-def test_tombstone_refresh_outage_has_bounded_retries(cycle, monkeypatch, caplog):
+def test_tombstone_refresh_outage_never_spends_retry_budget(cycle, monkeypatch, caplog):
     from onecdc.replicator import PARSE_FAILURE_LIMIT
 
     run, _, sent, repl = cycle
@@ -175,11 +285,11 @@ def test_tombstone_refresh_outage_has_bounded_retries(cycle, monkeypatch, caplog
         raise ConnectionError
 
     monkeypatch.setattr(repl.metadata, 'get_metadata', unavailable)
-    for _ in range(PARSE_FAILURE_LIMIT - 1):
-        run(deleted(name='Catalog_Unknown'))
-        assert not sent
-    run(deleted(name='Catalog_Unknown'))
-    assert sent == [511] and 'CHANGES LOST' in caplog.text
+    for _ in range(PARSE_FAILURE_LIMIT + 1):
+        with pytest.raises(ConnectionError):
+            run(deleted(name='Catalog_Unknown'))
+    assert not sent and not repl._parse_failures and 'CHANGES LOST' not in caplog.text
+    assert 'CDC STALLED' in caplog.text
 
 
 def test_tombstone_refresh_outage_retries_until_recovery(cycle, monkeypatch):
@@ -190,8 +300,9 @@ def test_tombstone_refresh_outage_retries_until_recovery(cycle, monkeypatch):
         raise ConnectionError
 
     monkeypatch.setattr(repl.metadata, 'get_metadata', unavailable)
-    run(deleted())
-    assert not sent and OWNER in repl.changes.failed_objects
+    with pytest.raises(ConnectionError):
+        run(deleted())
+    assert not sent
     repl.metadata[OWNER] = owner
     run(deleted())
     assert sent == [511] and rows(OWNER)[0].is_deleted_or_empty
@@ -237,10 +348,13 @@ def test_catalog_with_encoded_name_and_alternate_prefix(cycle):
     '<at:deleted-entry/>', '<x:deleted-entry xmlns:x="urn:unexpected"/>',
     '<at:deleted-entry ref="http://[broken"/>'])
 @pytest.mark.parametrize('mixed', [True, False])
-def test_bad_tombstone_does_not_block_package(cycle, caplog, invalid, mixed):
+def test_bad_tombstone_has_bounded_retries(cycle, caplog, invalid, mixed):
     run, rows, sent, repl = cycle
     run((live(REF) + deleted(UUID(int=2)) if mixed else '') + invalid)
-    assert sent == [511]
+    assert not sent
+    for _ in range(2):
+        run((live(REF) + deleted(UUID(int=2)) if mixed else '') + invalid)
+    assert sent == [511] and 'CHANGES LOST' in caplog.text
     assert repl.changes.entries_read == (3 if mixed else 1)
     if mixed:
         assert {r.Ref_Key: r.is_deleted_or_empty for r in rows(OWNER)} == {REF: False, UUID(int=2): True}
@@ -250,7 +364,7 @@ def test_bad_tombstone_does_not_block_package(cycle, caplog, invalid, mixed):
 def test_malformed_entries_do_not_block_valid_rows(cycle, caplog):
     run, rows, sent, repl = cycle
     run('<entry/><entry>bad</entry><entry><category/><category/></entry>' + live(REF))
-    assert sent == [511] and repl.changes.entries_read == 4
+    assert not sent and repl.changes.entries_read == 4
     assert rows(OWNER)[0].Ref_Key == REF
     assert 'skipped 3 malformed Atom entry' in caplog.text
 
@@ -286,7 +400,7 @@ def test_missing_registry_entry_blocks_ack(cycle, monkeypatch, caplog):
 
 
 @pytest.mark.parametrize('bad_metadata', ['missing', 'table_part', 'wrong_key'])
-def test_only_skipped_deletion_is_confirmed(cycle, monkeypatch, caplog, bad_metadata):
+def test_only_skipped_deletion_retries(cycle, monkeypatch, caplog, bad_metadata):
     run, _, sent, repl = cycle
     name = 'Catalog_Products'
     refreshed = []
@@ -298,8 +412,8 @@ def test_only_skipped_deletion_is_confirmed(cycle, monkeypatch, caplog, bad_meta
 
     run(deleted(name=name))
 
-    assert sent == [511] and repl.changes.entries_read == 1
-    assert not repl.changes.deletions
+    assert not sent and repl.changes.entries_read == 1
+    assert name in repl.changes.failed_objects and not repl.changes.deletions
     assert len(refreshed) == (1 if bad_metadata == 'missing' else 0)
     assert any(r.levelname == 'ERROR' and f'skipping 1 deleted-entry for {name}' in r.message
                for r in caplog.records)
@@ -333,7 +447,7 @@ def test_invalid_table_part_key_skips_only_that_part(cycle, monkeypatch, caplog,
 
     run(deleted())
 
-    assert sent == [511]
+    assert not sent and PART in repl.changes.failed_objects
     assert rows(OWNER)[0].is_deleted_or_empty
     assert len(rows(PART)) == 2 and not any(r.is_deleted_or_empty for r in rows(PART))
     assert rows(good_part)[0].is_deleted_or_empty

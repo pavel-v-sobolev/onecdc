@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "onecdc"
-version = "2.5.0"
+version = "2.6.0"
 description = "Change data capture (CDC) from 1C:Enterprise to your data warehouse"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -97,6 +97,10 @@ addopts = "-m 'not integration'"
 markers = [
     "integration: требует живого сервера 1С (параметры из tests/test_cdc_run_once.py)",
 ]
+
+[tool.hatch.build.targets.sdist]
+# Настройки живых стендов не входят в публикуемый архив.
+exclude = ["/tests/*.env"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/onecdc"]

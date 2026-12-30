@@ -15,7 +15,6 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from datetime import datetime
 
-import xmltodict
 from sqlalchemy import (String, Uuid, BigInteger, Integer, SmallInteger, Numeric, Boolean, DateTime,
                         Float, JSON, Column, Engine, MetaData, Table, bindparam, case, func, inspect, select, update)
 from sqlalchemy.dialects.postgresql import JSONB
@@ -25,6 +24,7 @@ from dbmerge import dbmerge
 from onecdc.name_mapper import SCOPE_OBJECT, NameMapper, field_scope
 from onecdc.db_logs import LOAD_TYPE_CHANGES, REPLICATOR_LOG, align_timestamp_columns
 from onecdc.common_functions import (check_verify_ssl, format_bytes, odata_auth_header, tls_options,
+                                     MAX_RESPONSE_BYTES, ODataFormatError, parse_odata, read_within_limit,
                                      parse_object_full_name, raise_for_status)
 from onecdc.logging_config import get_logger, load_mode, LOAD_MODE_METADATA
 
@@ -294,19 +294,21 @@ class MetadataReader(UserDict):
         temp_schema: Сохраняется для совместимости; не задаёт схему таблиц при записи реестра.
         name_mapper: Общий `NameMapper`; при `None` создаётся из `engine` и `schema`.
         verify_ssl: Проверять сертификат 1С (True), указать путь к PEM или отключить проверку (False).
+        max_response_bytes: Предел тела `$metadata` в байтах; `None` снимает ограничение.
     """
 
     def __init__(self, odata_url:str, odata_auth: tuple[str, str] | None = None,
                  request_timeout: float | None = None,
                  engine: Engine | None = None, schema: str | None = None,
                  temp_schema: str | None = None, name_mapper: "NameMapper | None" = None,
-                 *, verify_ssl: bool | str = True):
+                 *, verify_ssl: bool | str = True, max_response_bytes: int | None = MAX_RESPONSE_BYTES):
         super().__init__()
         self.odata_url=odata_url
         # Пара (пользователь, пароль) уходит в requests не кортежем, а своим заголовком:
         # его Basic кодируется в latin-1 и падает на кириллице (см. odata_auth_header).
         self.odata_auth = odata_auth_header(odata_auth)
         self.request_timeout=request_timeout
+        self.max_response_bytes = max_response_bytes
         self.verify_ssl = check_verify_ssl(verify_ssl)
         # В конструкторе метаданные НЕ загружаются (без сетевого запроса), чтобы недоступность 1С
         # на старте не роняла процесс. Загрузка — get_metadata(), которая выставляет is_loaded=True.
@@ -520,19 +522,30 @@ class MetadataReader(UserDict):
         logger.info('Requesting metadata from 1C ODATA')
         
         url = f'{self.odata_url}/$metadata'
-        response = requests.get(url, auth=self.odata_auth, **tls_options(self.verify_ssl),
-                                timeout=resolve_timeout(self.request_timeout))
-        raise_for_status(response, '$metadata')
-        logger.info('Metadata received (%s)', format_bytes(len(response.content)))
-
-        metadata = xmltodict.parse(response.text,force_list=('Property','PropertyRef','ComplexType','EntityType'))
-        metadata_schema = ((metadata.get('edmx:Edmx') or {}).get('edmx:DataServices') or {}).get('Schema') or {}
-        metadata_entity_types = metadata_schema.get('EntityType') or []
+        with requests.get(url, auth=self.odata_auth, stream=True, **tls_options(self.verify_ssl),
+                          timeout=resolve_timeout(self.request_timeout)) as response:
+            raise_for_status(response, '$metadata')
+            body = read_within_limit(response, self.max_response_bytes, '$metadata')
+        logger.info('Metadata received (%s)', format_bytes(len(body)))
+        root = parse_odata(body, 'edmx:Edmx', '$metadata',
+                           ('Schema', 'Property', 'PropertyRef', 'ComplexType', 'EntityType'))
+        services = root.get('edmx:DataServices') if isinstance(root, dict) else None
+        schemas = services.get('Schema') if isinstance(services, dict) else None
+        if not schemas or not all(isinstance(s, dict) for s in schemas):
+            raise ODataFormatError('$metadata: expected DataServices with Schema')
+        types = {'EntityType': {}, 'ComplexType': {}}
+        for schema in schemas:
+            for kind, definitions in types.items():
+                for item in schema.get(kind, []):
+                    name = item.get('@Name') if isinstance(item, dict) else None
+                    if not name or definitions.setdefault(name, item) != item:
+                        raise ODataFormatError(f'$metadata: invalid or conflicting {kind} {name}')
+        metadata_entity_types = types['EntityType'].values()
         # Виртуальные таблицы регистров (_Balance/_Turnover) приходят как ComplexType — нужны для
         # классификации полей регистра на измерения/ресурсы/реквизиты (см. _classify_register_fields).
         # Табличные части документов и справочников также приходят как ComplexType.
         complextypes = {ct.get('@Name'): [p.get('@Name') for p in (ct.get('Property') or [])]
-                        for ct in (metadata_schema.get('ComplexType') or [])}
+                        for ct in types['ComplexType'].values()}
 
 
         # Имена всех EntityType — по ним отличается независимый регистр от регистраторного:
@@ -584,6 +597,8 @@ class MetadataReader(UserDict):
                 objects[item_name] = MetadataObject(item_name, properties, primary_key, object_key, 
                                                  is_table_part=is_table_part)
 
+        if not objects:
+            raise ODataFormatError('$metadata: no supported entities')
         return objects
 
     # --- Реестр объектов и состояния полной выгрузки (onecdc_metadata_objects) ---

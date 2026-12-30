@@ -16,6 +16,9 @@ import pytest
 from debug_config import TESTS_DIR, contour
 
 CONTOURS = ('trade_demo1', 'buh_demo1')
+requires_lab_files = pytest.mark.skipif(
+    (TESTS_DIR.parent / 'PKG-INFO').is_file() and not any(TESTS_DIR.glob('*_demo1.env')),
+    reason='The source distribution excludes live test credentials')
 
 
 def _write(path: Path, **values) -> None:
@@ -23,6 +26,7 @@ def _write(path: Path, **values) -> None:
 
 
 @pytest.mark.parametrize("name", CONTOURS)
+@requires_lab_files
 def test_the_shipped_contours_are_complete(name):
     """Файлы в репозитории должны быть рабочими, иначе они только сбивают с толку."""
     settings = contour(name)
@@ -90,6 +94,7 @@ def test_the_file_is_parsed_and_not_executed(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("name", CONTOURS)
+@requires_lab_files
 def test_a_contour_file_says_it_is_a_lab_stand(name):
     """
     Эти файлы копируют и правят. В них должно быть написано, что боевым значениям здесь не место

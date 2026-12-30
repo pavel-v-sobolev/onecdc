@@ -83,7 +83,7 @@ def test_unverified_reference_classes_are_not_claimed_as_supported(object_name):
 
     assert object_name not in reader, 'класс не должен сохраняться'
     assert parsed[object_name] == 1, 'но сосчитан быть должен: пакет подтверждается по прочитанным'
-    assert any("CHANGES LOST" in r.getMessage() for r in records), 'пропуск обязан быть громким'
+    assert any("SKIP_PENDING" in r.getMessage() for r in records), 'пропуск обязан быть громким'
 
 
 def test_accounting_register_is_parsed_like_accumulation_register(caplog):
@@ -135,10 +135,10 @@ def test_unsupported_class_is_skipped_and_reported(caplog):
     assert "CalculationRegister_Nachisleniya" not in reader   # не сохранён
     assert parsed["CalculationRegister_Nachisleniya"] == 2     # но сосчитан
     text = caplog.text
-    assert "CHANGES LOST" in text
+    assert "SKIP_PENDING" in text
     assert "2 entries" in text                                 # один лог на пакет, с количеством
     assert "Catalog" in text, 'в сообщении должен быть перечень поддерживаемых классов'
-    assert [r.levelname for r in caplog.records if "CHANGES LOST" in r.getMessage()] == ["ERROR"]
+    assert [r.levelname for r in caplog.records if "SKIP_PENDING" in r.getMessage()] == ["ERROR"]
 
 
 def test_catalogs_are_saved_before_documents_and_registers():

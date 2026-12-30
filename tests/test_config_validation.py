@@ -76,7 +76,8 @@ def test_empty_queue_guid_logs_available_nodes(db, caplog):
         repl = _make(db, odata_url=odata_url, queue_guid="")
         with caplog.at_level(logging.ERROR, logger="onecdc"):
             with pytest.raises(ValueError, match="queue_guid is not set"):
-                repl.changes.read_changes()
+                repl.run_once()
+        repl.close()
 
     listing = "\n".join(record.getMessage() for record in caplog.records)
     assert fake.queue_guid in listing

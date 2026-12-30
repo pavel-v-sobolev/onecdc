@@ -29,10 +29,11 @@ class InvalidExchangeNode(ValueError):
     """Настроенный узел отсутствует либо непригоден для чтения изменений."""
 
 
-def _deleted_refs(feed: dict, message_no: int) -> tuple[dict[str, set[UUID]], int]:
+def _deleted_refs(feed: dict, message_no: int) -> tuple[dict[str, set[UUID]], int, int]:
     """Ссылки Atom Tombstones и число событий в ответе, включая пропущенные."""
     refs: dict[str, set[UUID]] = {}
     count = 0
+    malformed = 0
     for tag, values in feed.items():
         if tag.split(':')[-1] != 'deleted-entry':
             continue
@@ -50,11 +51,14 @@ def _deleted_refs(feed: dict, message_no: int) -> tuple[dict[str, set[UUID]], in
                 if not match or match[1].partition('_')[0] not in ENTITY_TYPES:
                     raise ValueError('expected document or catalog GUID')
                 key = UUID(match[2])
+                if not key.int:
+                    raise ValueError('empty GUID')
             except ValueError as exc:
+                malformed += 1
                 logger.error('Message %s: skipping malformed deleted-entry: %s', message_no, exc)
                 continue
             refs.setdefault(match[1], set()).add(key)
-    return refs, count
+    return refs, count, malformed
 
 # Таймаут подтверждения пакета: (connect, read). Намеренно свой, а не общий DEFAULT_REQUEST_TIMEOUT
 # — см. notify_changes_received. Эти значения меньше LEASE_ROLE_TTL, но ограничивают
@@ -135,9 +139,11 @@ class ChangeReader(DataReader):
         # Различать обязательно: пакет из одних неподдерживаемых классов даёт ноль объектов, и по
         # их числу он неотличим от пустого пакета. А трактовки у этих двух случаев противоположные
         # (см. Replicator.run_once): пустой не подтверждаем, непустой — обязаны.
-        refs, count = _deleted_refs(feed or {}, self.message_no)
+        refs, count, malformed = _deleted_refs(feed or {}, self.message_no)
         self.entries_read = len(change_entries) + count
         parsed = self.read_data_entries(change_entries, required_metadata=refs)
+        if malformed:
+            self.failed_objects['<deleted-entry>'] = f'{malformed} malformed deletions'
         if refs:
             self._read_deletions(refs)
         if count:
@@ -160,15 +166,14 @@ class ChangeReader(DataReader):
         accepted: dict[str, set[UUID]] = {}
         for name, keys in refs.items():
             meta = snapshot.get(name)
-            if meta is None and self._refresh_failed:
-                self.failed_objects[name] = 'cannot refresh metadata for deleted-entry'
-                continue
             if meta is None or meta.is_table_part or meta.primary_key != {'Ref_Key': 'Guid'}:
+                self.failed_objects[name] = 'unknown metadata or invalid deleted-entry key'
                 logger.error('Message %s: skipping %s deleted-entry for %s: unknown metadata or '
                              'invalid key', self.message_no, len(keys), name)
                 continue
             conflicts = keys.intersection(self[name].data.get('Ref_Key', ())) if name in self else set()
             if conflicts:
+                self.skipped_objects.add(name + ' (conflicting deletion)')
                 logger.error('Message %s: skipping %s deleted-entry for %s: conflicting live entry '
                              '(example Ref_Key=%s)', self.message_no, len(conflicts), name, min(conflicts))
                 keys = keys - conflicts
@@ -181,6 +186,7 @@ class ChangeReader(DataReader):
         for part, meta in snapshot.items():
             if meta.is_table_part and (owner := self.metadata.owner_of(part, snapshot=snapshot)) in accepted:
                 if not meta.primary_key or meta.object_key != ['Ref_Key']:
+                    self.failed_objects[part] = 'invalid table part key for deletion'
                     logger.error('Message %s: skipping physical deletion in table part %s of %s '
                                  'for %s owners: invalid table part key',
                                  self.message_no, part, owner, len(accepted[owner]))
@@ -198,21 +204,21 @@ class ChangeReader(DataReader):
         HTTP-ошибка передаётся вызывающему; следующий цикл заново читает ReceivedNo.
         """
         url = f"{self.odata_url}/NotifyChangesReceived?DataExchangePoint='{self.odata_url}/ExchangePlan_{self.exchange_name}(guid'{self.queue_guid}')'&MessageNo={self.message_no}"
-        response = requests.post(url, auth=self.odata_auth, timeout=NOTIFY_TIMEOUT,
-                                 **tls_options(self.verify_ssl))
         # Ошибочный HTTP-ответ вызывает HTTPError. При следующей попытке номер пакета
         # определяется заново по ReceivedNo: сервер мог обработать запрос до обрыва ответа.
-        raise_for_status(response, f'NotifyChangesReceived (message {self.message_no})')
+        with requests.post(url, auth=self.odata_auth, timeout=NOTIFY_TIMEOUT, stream=True,
+                           **tls_options(self.verify_ssl)) as response:
+            raise_for_status(response, f'NotifyChangesReceived (message {self.message_no})')
         logger.info(f"Changes confirmed for queue {self.queue_guid} (message {self.message_no})")
 
 
     def read_nodes(self) -> list[dict]:
         """Вернуть все узлы плана обмена в формате OData, включая ЭтотУзел."""
         url = f"{self.odata_url}/ExchangePlan_{self.exchange_name}?$format=json"
-        response = requests.get(url, auth=self.odata_auth, timeout=resolve_timeout(self.request_timeout),
-                                **tls_options(self.verify_ssl))
-        raise_for_status(response, f'ExchangePlan_{self.exchange_name}')
-        payload = response.json()
+        with requests.get(url, auth=self.odata_auth, timeout=resolve_timeout(self.request_timeout),
+                          stream=True, **tls_options(self.verify_ssl)) as response:
+            raise_for_status(response, f'ExchangePlan_{self.exchange_name}')
+            payload = response.json()
         nodes = payload.get('value') if isinstance(payload, dict) else None
         if not isinstance(nodes, list) or any(not isinstance(node, dict) or 'Ref_Key' not in node
                                                for node in nodes):

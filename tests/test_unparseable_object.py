@@ -76,6 +76,19 @@ def test_the_package_is_not_confirmed_while_attempts_remain(db, caplog):
             repl.close()
 
 
+def test_retry_limit_survives_three_independent_process_lifetimes(db, caplog):
+    with fake_1c.running_server(RESPONSES) as (url, fake):
+        for attempt in range(1, PARSE_FAILURE_LIMIT + 1):
+            with _replicator(db, url, fake) as repl:
+                _break_metadata(repl)
+                repl.run_once()
+                if attempt < PARSE_FAILURE_LIMIT:
+                    assert fake.received_no == 0
+                    assert repl._parse_failures[VICTIM] == attempt
+                    assert 'CHANGES LOST' not in caplog.text
+        assert fake.received_no == 1 and 'CHANGES LOST' in caplog.text
+
+
 def test_attempts_run_out_and_the_plan_moves_on(db, caplog):
     """
     Главное свойство: попытки кончаются. Иначе один объект держит весь план обмена бесконечно.
@@ -112,12 +125,12 @@ def test_an_object_that_fixes_itself_does_not_carry_old_failures(db):
             restored = repl.metadata[VICTIM]        # снимок ДО поломки: метаданные уже загружены
             _break_metadata(repl)
             repl.run_once()
-            assert repl._parse_failures.get("Catalog_Номенклатура") == 1
+            assert repl._parse_failures.get(VICTIM) == 1
 
             # Часть опубликовали — следующий пакет разбирается целиком.
             repl.metadata[VICTIM] = restored
             repl.run_once()
 
-            assert "Catalog_Номенклатура" not in repl._parse_failures
+            assert VICTIM not in repl._parse_failures
         finally:
             repl.close()

@@ -18,34 +18,46 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import requests
-from dbmerge import LeaseHandle, mergeResult, MergeTracker
-from sqlalchemy import Engine, Integer, MetaData, Numeric, Table, and_
+from dbmerge import Lease, LeaseLost, LeaseHandle, mergeResult, MergeTracker
+from sqlalchemy import Engine, Integer, MetaData, Numeric, Table, and_, event, func, select
 from sqlalchemy.exc import NoSuchTableError, OperationalError
 
 from onecdc.metadata_reader import SUPPORTED_TYPES, FullLoadRequestError, MetadataReader, type_mapping
-from onecdc.common_functions import (ResponseTooLargeError,
+from onecdc.common_functions import (ODataFormatError, ResponseTooLargeError,
                                      check_queue_guid, extract_error_text, format_bytes, format_duration,
-                                     instance_owner, odata_datetime_value)
+                                     odata_datetime_value)
 from onecdc.data_reader import (DataReader, SourceTypeError, FULL_LOAD_MESSAGE_NO,
                                 IS_DELETED_OR_EMPTY_FIELD, MAX_RESPONSE_BYTES)
+from onecdc.cdc_progress import CDCProgress
 from onecdc.change_reader import ChangeReader, InvalidExchangeNode
 from onecdc.full_load_claim import FullLoadClaim
 from onecdc.name_mapper import NameMapper
 from onecdc.db_writer import DBWriter, save_order_key
 from onecdc.common_functions import check_verify_ssl
 from onecdc.db_logs import (DEFAULT_LOG_RETENTION_DAYS, LOAD_TYPE_CHANGES, LOAD_TYPE_FULL,
-                            NODE_HEARTBEAT_FIELD,
-                            NODE_KEY_FIELD, NODE_OWNER_FIELD, ReplicatorLog, _check_db_schema,
-                            align_merge_timestamps,
-                            create_table_if_absent,
-                            exchange_nodes_table)
+                            ReplicatorLog, _check_db_schema, align_merge_timestamps,
+                            prepare_exchange_nodes)
 from onecdc.full_load_keys import (FullLoadKeys, drop_orphaned_keys_tables,
                                    mark_orphaned_table_part)
-from onecdc.lease import Lease, lease_engine
 from onecdc.stop_signal import StopSignal, install_signal_handlers, stop_requested
 from onecdc.logging_config import _ensure_handler, get_logger, load_mode, LOAD_MODE_CHANGES, LOAD_MODE_FULL
 
 logger = get_logger(__name__)
+
+# Ложный перехват читателя опаснее задержки. У полной выгрузки свой, короткий TTL.
+LEASE_ROLE_TTL = 900.0
+LEASE_HEARTBEAT_PERIOD = 20.0
+
+
+def _node_engine(engine: Engine) -> Engine:
+    """Только служебные транзакции dbmerge.Lease; пул и настройки приложения не меняем."""
+    local = engine.execution_options()
+
+    @event.listens_for(local, 'begin')
+    def read_committed(conn):
+        conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+
+    return local
 
 # Ретрай упавшего цикла (run_forever): экспоненциальная пауза вместо слепого повтора каждые
 # interval секунд. Неудачный SelectChanges — это не бесплатная попытка: 1С успевает отработать
@@ -63,9 +75,11 @@ DEFAULT_MAX_BACKOFF = 1800.0
 # Пауза перед повтором полной выгрузки объекта, упавшей в фоне. Без неё цикл брался за тот же
 # объект каждый interval (обычно минуту) и читал его с нуля — а прогон бывает на сотни страниц.
 # Неустранимая беда (объект, который 1С не отдаёт целиком) давала так сутки непрерывной нагрузки
-# без единой полезной записи, и в логе — по строке в минуту. Удваивается до DEFAULT_MAX_BACKOFF,
+# без единой полезной записи, и в логе — по строке в минуту. Удваивается до FULL_LOAD_MAX_BACKOFF,
 # сбрасывается успешной выгрузкой.
 FULL_LOAD_RETRY_DELAY = 60.0
+FULL_LOAD_MAX_BACKOFF = 6 * 3600.0
+GATEWAY_CODES = {502, 503, 504}
 
 # HTTP-коды, при которых повтор того же запроса бессмысленен: права, адрес, состав запроса.
 # Такие ошибки сразу уводят паузу на потолок — процесс живёт (перезапуск ничего не чинит),
@@ -151,7 +165,7 @@ def _page_too_heavy(exc: BaseException) -> bool:
     """
     Отказ означает «страница тяжела для 1С» — значит лечится уменьшением страницы.
 
-    Три случая. `HTTPError` — сервер приложений не собрал ответ (память, временные файлы).
+    Три случая. `HTTPError` — сервер приложений не собрал ответ (память, неизвестный 500).
     `Timeout` на чтении — собирал дольше, чем мы согласны ждать: одна толстая entry на десяток
     мегабайт этого добивается легко. `ResponseTooLargeError` — собрал, но такой, что принимать его
     мы не станем.
@@ -167,7 +181,30 @@ def _page_too_heavy(exc: BaseException) -> bool:
         return True
     if isinstance(exc, requests.Timeout):
         return True
-    return isinstance(exc, requests.HTTPError) and not _is_permanent_error(exc)
+    if not isinstance(exc, requests.HTTPError):
+        return False
+    status = getattr(exc.response, 'status_code', None)
+    detail = getattr(exc, 'odata_detail', str(exc)).casefold()
+    if status in GATEWAY_CODES or status == 429 or _is_permanent_error(exc):
+        return False
+    if any(token in detail for token in ('no space left on device', 'недостаточно места',
+                                         'ошибка в запросе', 'неверный запрос', 'invalid query',
+                                         'несовместимые типы', 'нельзя сравнивать', 'ошибка синтаксиса')):
+        return False
+    return status in (413, 500) or 'недостаточно памяти' in detail
+
+
+def _read_page(reader, object_name, **params):
+    """Повторяем временный отказ прокси без изменения $skip, $top и потолка объекта."""
+    for delay in (1, 2, None):
+        try:
+            return reader.read_object(object_name, **params)
+        except requests.HTTPError as exc:
+            if delay is None or getattr(exc.response, 'status_code', None) not in GATEWAY_CODES:
+                raise
+            logger.warning('Gateway failure reading %s at offset %s; retry in %ss',
+                           object_name, params['skip'], delay)
+            time.sleep(delay)
 
 
 def _is_permanent_error(exc: BaseException) -> bool:
@@ -182,7 +219,9 @@ def _database_locked(exc: BaseException) -> bool:
     response = getattr(exc, 'response', None)
     if getattr(response, 'status_code', None) != 403:
         return False
-    description = extract_error_text(response.text)
+    description = getattr(exc, 'odata_detail', None)
+    if description is None:
+        description = extract_error_text(response.text)
     return ('Ошибка разделенного доступа к информационной базе' in description
             and 'База данных заблокирована:' in description)
 
@@ -751,7 +790,7 @@ class Replicator:
                                        verify_ssl=self._verify_ssl,
                                        engine=self.engine, schema=self.db_schema,
                                        temp_schema=self.db_temp_schema,
-                                       name_mapper=self.name_mapper)
+                                       name_mapper=self.name_mapper, max_response_bytes=max_response_bytes)
 
         # Фоновая полная выгрузка: пул потоков.
         self._full_load_workers = _check_full_load_workers(full_load_workers)
@@ -770,13 +809,6 @@ class Replicator:
         # потому, что подбор по весу ответа (_next_page_size) причину отказа не видит и вернул бы
         # размер обратно — см. _load_pages.
         self._full_load_page_limit: dict[str, int] = {}
-        # Захват объекта под выгрузку (см. full_load_claim): не пускает второго ни в этом процессе,
-        # ни в чужом. Репликатор и расписание могут быть подняты в разных контейнерах, поэтому
-        # заслон только один и только в БД — множество в памяти их бы не развело.
-        # Отдельный пул под отметки живости: иначе страницы выгрузки разбирают соединения,
-        # потоку отметки не достаётся, и живой процесс теряет аренду или захват (см.
-        # lease_engine). Пул один на адрес БД — им пользуются и аренды, и оба реестра.
-        self._lease_engine = lease_engine(self.engine)
         # {объект: сколько циклов подряд не разбирается} — см. _package_is_blocked.
         self._parse_failures: dict[str, int] = {}
         # Потолок размера ответа 1С (см. MAX_RESPONSE_BYTES). None — без ограничения.
@@ -807,24 +839,11 @@ class Replicator:
             self.engine, self.db_schema,
             retention_days=_check_log_retention_days(log_retention_days))
 
-        # Аренда узла обмена: читать изменения одного узла вправе ровно один процесс. Без неё
-        # два репликатора читают и подтверждают параллельно, а подтверждение удаляет регистрации
-        # изменений в самой 1С — вернуть их нечем (витрину-то всегда можно пересобрать).
-        # Таблицу создаём сразу и безусловно: захват — это UPDATE, и по отсутствующей строке он
-        # дал бы «занято», а отсутствие таблицы пришлось бы трактовать как «можно всем».
-        self._nodes_table = exchange_nodes_table(MetaData(), self.db_schema)
-        create_table_if_absent(self.engine, self._nodes_table)
-        self._node_lease = Lease(self._lease_engine, lambda: self._nodes_table,
-                                 instance_owner(self._owner_label), subject='exchange-node',
-                                 key_field=NODE_KEY_FIELD, owner_field=NODE_OWNER_FIELD,
-                                 heartbeat_field=NODE_HEARTBEAT_FIELD)
-        # Строку узла заводим, только когда узел задан: иначе репликатор «только для выгрузок»
-        # оставлял в onecdc_exchange_nodes строку с пустым ключом и выдуманным планом обмена.
-        if self._queue_guid:
-            self._node_lease.ensure_row(self._queue_guid, exchange_name=self._exchange_name)
-        # Кого мы уже сообщили как владельца узла: лог пишется только на переходах, иначе
-        # процесс, которому узел не достался, засыпал бы лог одинаковой строкой каждый цикл.
-        self._node_holder_logged: str | None = None
+        nodes = prepare_exchange_nodes(self.engine, self.db_schema, self._queue_guid, self._exchange_name)
+        self._progress = CDCProgress(self.engine, nodes, self._queue_guid, self._exchange_name,
+                                     self.onecdc_replicator_log)
+        self._node_handle: LeaseHandle | None = None
+        self._node_busy = False
         # Держит ли аренду узла внешний цикл (run_forever). Одиночный run_once отпускает её сам.
         self._keep_node_lease = False
         # Действующий StopSignal текущего run_forever — через него цикл останавливают снаружи,
@@ -837,6 +856,20 @@ class Replicator:
         self._owns_tracker = tracker is None
         self.tracker = (MergeTracker(self.engine, schema=self.db_schema)
                         if tracker is None else tracker)
+        # Захват и release могут пересечься с heartbeat. Для этих коротких транзакций
+        # нужен свежий снимок после ожидания блокировки, даже если у приложения SERIALIZABLE.
+        # Пулы остаются прежними; guard_progress использует транзакцию вызывающего кода.
+        self._node_lease = Lease(
+            _node_engine(self.engine),
+            self.tracker.table, self.tracker.owner, period=LEASE_HEARTBEAT_PERIOD, ttl=LEASE_ROLE_TTL,
+            heartbeat_engine=_node_engine(self.tracker.heartbeat_engine))
+        if self._queue_guid:
+            schema = self.db_schema
+            if schema is None:
+                with self.engine.connect() as conn:
+                    schema = conn.scalar(select(func.current_schema()))
+            self._node_resource = f'onecdc:cdc:{schema}:{self._queue_guid}'
+            self._node_lease.ensure(self._node_resource)
         self.writer.tracker = self.tracker
         self._full_load_claim = FullLoadClaim(self.tracker, self.metadata, self.db_schema)
 
@@ -878,16 +911,29 @@ class Replicator:
                 При `False` запись в БД и назначение полной выгрузки сохраняются.
         """
         self._check_changes_are_configured()
+        if not self._queue_guid:
+            # Диагностика конфигурации без создания аренды и строки с пустым ключом.
+            self.changes._raise_no_queue_guid()
         # Узел обмена берём перед чтением, а не перед подтверждением. Проверки перед
         # подтверждением мало: вред наносит уже сам SelectChanges второго процесса — он помечает
         # свежие изменения номером сообщения, который потом удалит первый своим подтверждением.
         # Захват должен закрывать цикл целиком.
         if not self._claim_node():
             return
+        self.changes.message_no = 0
         try:
             self._run_once_claimed(notify_changes)
+        except LeaseLost:
+            logger.warning('Exchange node %s was taken over before confirmation, skipping cycle',
+                           self._queue_guid)
         except FullLoadRequestError as exc:
+            if notify_changes:
+                self._progress.failure(self._node_handle, self.changes.message_no or None, type(exc).__name__)
             logger.error('Cannot schedule full load; skipping CDC cycle without confirmation: %s', exc)
+        except Exception as exc:
+            if notify_changes:
+                self._progress.failure(self._node_handle, self.changes.message_no or None, type(exc).__name__)
+            raise
         finally:
             # Внутри run_forever аренда живёт через все циклы: отпускать её каждую минуту значило
             # бы устраивать новую гонку на ровном месте, а читатель мигал бы между процессами.
@@ -897,23 +943,28 @@ class Replicator:
             # захваченным — следующий запуск через минуту не смог бы его взять и молча ничего бы
             # не сделал, и так все 15 минут TTL.
             if not self._keep_node_lease:
-                self._node_lease.release(self._queue_guid)
+                self._release_node()
+
+    def _release_node(self):
+        handle, self._node_handle = self._node_handle, None
+        if handle is not None:
+            self._node_lease.release(handle.name, token=handle.token)
 
     def _claim_node(self) -> bool:
-        """Захватывает узел обмена. False — читает кто-то другой, цикл пропускаем."""
-        if self._node_lease.acquire(self._queue_guid):
-            if self._node_holder_logged is not None:
-                logger.info("Exchange node %s is ours now, reading changes", self._queue_guid)
-                self._node_holder_logged = None
-            return True
-        holder = self._node_lease.live_owners().get(self._queue_guid, '?')
-        if self._node_holder_logged != holder:
-            # Только на переходе: иначе процесс, которому узел не достался, писал бы эту строку
-            # каждый цикл, и лог стал бы нечитаемым.
-            logger.info("Exchange node %s is being read by %s, skipping this cycle",
-                        self._queue_guid, holder)
-            self._node_holder_logged = holder
-        return False
+        """В цикле сохраняем действующий токен: dbmerge не допускает повторный захват."""
+        if self._node_handle is not None:
+            try:
+                self._node_handle.check()
+                return True
+            except LeaseLost:
+                self._release_node()
+        self._node_handle = self._node_lease.acquire_handle(self._node_resource)
+        busy = self._node_handle is None
+        if busy != self._node_busy:
+            logger.info('Exchange node %s: %s', self._queue_guid,
+                        'busy, skipping this cycle' if busy else 'acquired, reading changes')
+            self._node_busy = busy
+        return not busy
 
     def _run_once_claimed(self, notify_changes: bool) -> None:
         """Тело цикла под захваченным узлом обмена (см. run_once)."""
@@ -924,8 +975,8 @@ class Replicator:
                 logger.info('Refreshing 1C metadata after %s CDC cycles', self._cycles_since_metadata_refresh)
             try:
                 self.metadata.get_metadata()
-            except Exception as exc:
-                if isinstance(exc, FullLoadRequestError) or not self.metadata.is_loaded:
+            except (requests.RequestException, ResponseTooLargeError, ODataFormatError, ConnectionError) as exc:
+                if not self.metadata.is_loaded:
                     raise
                 _log_failure(exc, 'Scheduled metadata refresh failed; continuing CDC with the last snapshot')
             else:
@@ -939,10 +990,7 @@ class Replicator:
         # корректности — её обеспечивает заслон перед подтверждением, — а чтобы не тратить минуты
         # на merge, который параллельно делает законный владелец, и не сталкиваться с ним на
         # уникальном ключе.
-        if not self._node_lease.still_mine(self._queue_guid):
-            logger.warning("Exchange node %s was taken over while the package was being read — "
-                           "dropping this cycle, the package will come again", self._queue_guid)
-            return
+        self._node_handle.check()
         if refresh_cycles:
             self._cycles_since_metadata_refresh += 1
         self._save_changes()
@@ -957,6 +1005,8 @@ class Replicator:
         self.metadata.record_cdc_objects(owners)
         owners -= self._warned_unloaded_objects
         if owners and not self._require_full_load_for_new_objects(owners):
+            if notify_changes:
+                self._progress.failure(self._node_handle, self.changes.message_no, 'FullLoadRequestError')
             return
         
         # Считаем и entry, и deleted-entry, а не только разобранные объекты. Раньше условием
@@ -968,72 +1018,36 @@ class Replicator:
         # Это строго хуже смешанного пакета, где те же изменения теряются, но остальное едет.
         # Сохранить их мы всё равно не можем ни в том, ни в другом случае — значит остановка
         # ничего не спасает, а стоит всего плана. Политика одна: пакет прочитан — пакет
-        # подтверждён, а о потере кричит ERROR из read_data_entries.
+        # подтверждён, а о потере после ACK сообщает CDCProgress.
         if notify_changes and self.changes.entries_read > 0:
             if not self._package_is_blocked():
                 self._confirm_package()
         else:
+            if notify_changes:
+                self._progress.prepare(self._node_handle, self.changes.message_no, {}, set(),
+                                       PARSE_FAILURE_LIMIT, empty=True)
             logger.debug("No changes — skipping confirmation")
 
     def _package_is_blocked(self) -> bool:
-        """
-        Есть ли в пакете объект, который не разобрался и ещё не исчерпал попытки. True — пакет не
-        подтверждаем, он придёт снова.
+        """Счётчики узла, номера сообщения и имени объекта живут дольше процесса.
 
-        Зачем попытки, а не мгновенный пропуск. Причина неразбора бывает временной: метаданные
-        ещё не перечитались, объект вот-вот опубликуют в составе OData. Пропустить с первого раза
-        значило бы потерять изменения, которые прошли бы на следующем цикле.
-
-        Зачем попытки кончаются. Причина бывает и навсегда — табличная часть, чей `_RowType` не
-        включён в состав OData, не появится сама. До этого механизма такой объект останавливал
-        репликацию всего плана обмена: пакет не подтверждался, тот же SelectChanges уходил каждый
-        цикл, очередь копилась, а backoff разводил ошибку в логе до одной строки в полчаса — то
-        есть устойчивость цикла маскировала проблему.
-
-        Считаем в памяти процесса, а не в БД. run_forever крутится в одном процессе, так что
-        счётчик переживает все его циклы; а перезапуск — законный повод дать объекту свежий шанс,
-        и обычно именно перезапуском чинят причину.
-
-        Успешный разбор счётчик обнуляет: объект, починившийся сам, не должен нести груз прошлых
-        неудач.
+        Решение принимается только после успешных записей и обязательных заявок.
+        Успешный разбор снимает ошибку, а ошибки чтения и SQL не расходуют лимит.
         """
         failed = self.changes.failed_objects
-        # Сбрасываем счётчик только тем, кто разобрался полностью. Объект попадает в changes
-        # раньше, чем разбор доходит до его табличных частей, поэтому упавший на части владелец
-        # числится и там, и там — и сброс по одному лишь присутствию в changes обнулял бы счётчик
-        # каждый цикл. Попытки не кончались бы никогда, то есть механизм не работал бы.
-        for object_name in self.changes.keys() | self.changes.deletions.keys():
-            if object_name not in failed:
-                self._parse_failures.pop(object_name, None)
-
-        if not failed:
-            return False
-
-        retryable = {}
-        for object_name, reason in failed.items():
-            self._parse_failures[object_name] = self._parse_failures.get(object_name, 0) + 1
-            if self._parse_failures[object_name] < PARSE_FAILURE_LIMIT:
-                retryable[object_name] = (self._parse_failures[object_name], reason)
-
+        number = self.changes.message_no
+        self._confirm_started = time.monotonic()
+        counts = self._progress.prepare(self._node_handle, number, failed, self.changes.skipped_objects,
+                                        PARSE_FAILURE_LIMIT)
+        self._parse_failures = counts
+        retryable = [f'{name} (attempt {n} of {PARSE_FAILURE_LIMIT}): {failed[name]}'
+                     for name, n in counts.items() if n < PARSE_FAILURE_LIMIT]
         if retryable:
-            logger.warning(
-                "Package %s is NOT confirmed: %s could not be parsed — %s. It will be read again; "
-                "after %s attempts the package is confirmed without them",
-                self.changes.message_no, 'objects' if len(retryable) > 1 else 'an object',
-                '; '.join(f'{name} (attempt {n} of {PARSE_FAILURE_LIMIT}): {reason}'
-                          for name, (n, reason) in retryable.items()),
-                PARSE_FAILURE_LIMIT)
+            logger.warning('Package %s is NOT confirmed: objects could not be parsed — %s',
+                           number, '; '.join(retryable))
             return True
-
-        logger.error(
-            "CHANGES LOST: %s could not be parsed %s times in a row and the package is confirmed "
-            "without them — %s. 1C will not send these changes again; a full load of the affected "
-            "objects is the only way back. Fix the cause (most often a table part whose _RowType "
-            "is not published in the OData interface) and reload them",
-            ', '.join(failed), PARSE_FAILURE_LIMIT,
-            '; '.join(f'{name}: {reason}' for name, reason in failed.items()))
-        for object_name in failed:
-            self._parse_failures.pop(object_name, None)
+        if failed:
+            logger.error('SKIP_PENDING: message %s, parse limit reached for %s', number, ', '.join(failed))
         return False
 
     def _confirm_package(self) -> None:
@@ -1059,23 +1073,23 @@ class Replicator:
            сохранил всё сам, и часы работы 1С по такому подозрению несоразмерны.
         """
         # Отсчёт стартует ДО продления, а не после: замереть можно и между коммитом продления в
-        # БД и возвратом из still_mine, и этот кусок бюджет обязан покрывать.
-        started_at = time.monotonic()
-        if not self._node_lease.still_mine(self._queue_guid):
-            logger.warning("Exchange node %s was taken over while the package was being saved — "
-                           "not confirming it, the package will come again", self._queue_guid)
-            return
-
-        elapsed = time.monotonic() - started_at
+        # БД и возвратом из prepare, и этот кусок бюджет обязан покрывать.
+        elapsed = time.monotonic() - self._confirm_started
         if elapsed > CONFIRM_LEASE_BUDGET:
             logger.error("Exchange node %s: %.0fs passed between renewing the lease and "
                          "confirming the package — not confirming it, the package will come again",
                          self._queue_guid, elapsed)
             return
 
-        self.changes.notify_changes_received()
-
-        if not self._node_lease.still_mine(self._queue_guid):
+        try:
+            self.changes.notify_changes_received()
+        except Exception:
+            logger.error('CONFIRMATION_UNKNOWN: message %s; recheck ReceivedNo', self.changes.message_no)
+            raise
+        self._parse_failures.clear()
+        try:
+            self._progress.confirmed(self._node_handle, self.changes.message_no)
+        except LeaseLost:
             logger.error(
                 "Exchange node %s was taken over while package %s was being confirmed. The "
                 "confirmation may have removed change registrations this process never received. "
@@ -1131,7 +1145,8 @@ class Replicator:
             log_id = None
             try:
                 log_id = self.onecdc_replicator_log.start(
-                    self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES)
+                    self.changes.exchange_name, object_name, self.changes.message_no, LOAD_TYPE_CHANGES,
+                    queue_guid=self._queue_guid)
             except Exception as exc:
                 _log_failure(exc, 'Cannot start CDC journal for %s (package %s)',
                              object_name, self.changes.message_no)
@@ -1540,8 +1555,8 @@ class Replicator:
             if check_selection is not None:
                 check_selection(self.metadata.data)
             try:
-                page = reader.read_object(object_name, top=page_size, key_fields=key_fields,
-                                          extra_filter=extra_filter, skip=skip)
+                page = _read_page(reader, object_name, top=page_size, key_fields=key_fields,
+                                  extra_filter=extra_filter, skip=skip)
             except (requests.RequestException, ResponseTooLargeError) as exc:
                 # Страница не по зубам серверу 1С — уменьшаем её и повторяем с того же места.
                 # Смещение не сдвигалось. Что считается «не по зубам» — см. _page_too_heavy:
@@ -1552,7 +1567,8 @@ class Replicator:
                 if not _page_too_heavy(exc):
                     raise
                 if (can_cut and isinstance(exc, requests.HTTPError)
-                        and self._is_record_set_object(object_name)):
+                        and (self._is_record_set_object(object_name)
+                             or 'недостаточно памяти' in getattr(exc, 'odata_detail', '').casefold())):
                     # Регистру в режиме набора записей уменьшение страницы при отказе сервера не
                     # поможет: 1С поднимает в память все строки выборки и только потом отрезает
                     # $top (см. _load_object). Такой отказ означает «выборка велика», и лечится он
@@ -1771,14 +1787,19 @@ class Replicator:
         # Раньше на этом месте прогон просто заканчивался, отчитавшись успехом на половине объекта.
         oldest = newest = None
         if self._supports_date_bounds(object_name):
-            oldest = reader.read_date_bound(object_name, date_field, newest=False,
-                                            extra_filter=date_filter)
+            try:
+                oldest = reader.read_date_bound(object_name, date_field, newest=False,
+                                                extra_filter=date_filter)
+                if oldest is not None:
+                    newest = reader.read_date_bound(object_name, date_field, newest=True,
+                                                    extra_filter=date_filter)
+            except (ResponseTooLargeError, requests.RequestException) as exc:
+                if not _page_too_heavy(exc):
+                    raise
+                oldest = newest = None
             if oldest is None:
                 logger.warning("Full load of %s: its %s boundaries are unknown — falling back to "
                                "probing the history with empty windows", object_name, date_field)
-            else:
-                newest = reader.read_date_bound(object_name, date_field, newest=True,
-                                                extra_filter=date_filter)
 
         # «Сейчас» по часам этой машины, и годится любое приближение: окно вверх открыто, а вниз
         # мы идём встык, поэтому промах часов в любую сторону не создаёт дыры — только лишнее
@@ -2300,7 +2321,7 @@ class Replicator:
             if self._owns_tracker:
                 cleanup.callback(self.tracker.close)
             cleanup.callback(self._node_lease.close)
-            self._node_lease.release(self._queue_guid)
+            self._release_node()
 
     @contextmanager
     def claim_full_load(self, object_full_name: str):
@@ -2392,7 +2413,7 @@ class Replicator:
             logger.info("%s", stopped)
         except Exception as exc:
             delay = min(self._full_load_delay.get(object_full_name, FULL_LOAD_RETRY_DELAY)
-                        * BACKOFF_FACTOR, DEFAULT_MAX_BACKOFF)
+                        * BACKOFF_FACTOR, FULL_LOAD_MAX_BACKOFF)
             self._full_load_delay[object_full_name] = delay
             self._full_load_retry_at[object_full_name] = time.monotonic() + delay
             _log_failure(exc, "Background full_load of %s failed, retry in %ss",

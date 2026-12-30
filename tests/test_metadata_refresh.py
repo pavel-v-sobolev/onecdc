@@ -51,7 +51,8 @@ def test_new_field_after_failed_refresh_is_retried_without_periodic_poll(db, mon
         rep.metadata.get_metadata()
         entry = _entry('v')
         entry['content']['m:properties']['d:New'] = {'@m:type': 'Edm.Int64', '#text': '123'}
-        rep.changes.read_data_entries([entry])
+        with pytest.raises(ConnectionError):
+            rep.changes.read_data_entries([entry])
         rep.changes.read_data_entries([entry])
         assert len(calls) == 3 and rep.changes[OWNER].data['New'] == [123]
 
@@ -209,6 +210,29 @@ def test_unresolved_cdc_type_error_has_bounded_retries(db, monkeypatch, caplog, 
         assert 'CHANGES LOST' in caplog.text and OWNER in caplog.text
 
 
+@pytest.mark.parametrize('scheduled', [True, False])
+def test_sql_failure_never_consumes_parse_attempts(db, monkeypatch, scheduled):
+    from sqlalchemy.exc import OperationalError
+
+    with _rep(db, metadata_refresh_cycles=1) as rep:
+        monkeypatch.setattr(rep.metadata, '_fetch_and_parse_metadata', lambda: {OWNER: _schema('String')})
+        rep.metadata.get_metadata()
+        rep._cycles_since_metadata_refresh = int(scheduled)
+
+        def fail(*args, **kwargs):
+            raise OperationalError('sync', None, Exception('offline'))
+
+        def read():
+            rep.changes.read_data_entries([], required_metadata=['Catalog_Unknown'])
+
+        monkeypatch.setattr(rep.metadata, '_sync_objects', fail)
+        monkeypatch.setattr(rep.changes, 'read_changes', read)
+        monkeypatch.setattr(rep.changes, 'notify_changes_received', lambda: pytest.fail('unexpected ACK'))
+        with pytest.raises(OperationalError):
+            rep.run_once()
+        assert not rep._parse_failures
+
+
 def test_failed_scheduled_refresh_does_not_block_poll(db, monkeypatch, caplog):
     with _rep(db, metadata_refresh_cycles=1) as rep:
         events = []
@@ -216,7 +240,7 @@ def test_failed_scheduled_refresh_does_not_block_poll(db, monkeypatch, caplog):
         def fetch():
             events.append('refresh')
             if events.count('refresh') == 2:
-                raise RuntimeError('metadata unavailable')
+                raise ConnectionError('metadata unavailable')
             return {OWNER: _schema('String')}
 
         rep.changes.entries_read = 0

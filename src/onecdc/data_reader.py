@@ -18,9 +18,9 @@ from urllib.parse import quote
 import uuid
 
 from onecdc.metadata_reader import (COMPOSITE_GUID_SUFFIX, ENTITY_TYPES, REGISTER_TYPES,
-                                    SUPPORTED_TYPES, FullLoadRequestError, MetadataReader, resolve_timeout, type_mapping)
+                                    SUPPORTED_TYPES, MetadataReader, resolve_timeout, type_mapping)
 from onecdc.common_functions import (check_verify_ssl, format_bytes, odata_auth_header, tls_options,
-                                     odata_datetime_value, read_within_limit,
+                                     MAX_RESPONSE_BYTES, odata_datetime_value, read_within_limit,
                                      parse_object_full_name, parse_odata, raise_for_status)
 from onecdc.logging_config import get_logger
 
@@ -91,7 +91,6 @@ NUMERIC_TYPES = ('Double', 'Int64', 'Int32', 'Int16')
 # Предел 512 МиБ ограничивает тело ответа, но не общую память процесса: разбор и
 # параллельные выгрузки требуют дополнительного места. Для больших пакетов нужен дроссель: сформировать пакет поменьше 1С со стороны
 # клиента не заставить, $top и $filter она для SelectChanges игнорирует.
-MAX_RESPONSE_BYTES = 512 * 1024 * 1024
 
 # Пустая ссылка 1С — нулевой GUID (в данных 1С отдаёт именно его).
 EMPTY_UUID = uuid.UUID(int=0)
@@ -204,6 +203,8 @@ def _scalar_property_value(value: Any) -> tuple[bool, str | None]:
             return True, None
         if '#text' in value:
             return True, value['#text']
+        if str(value.get('@m:type', '')).startswith('Edm.') and all(k.startswith('@') for k in value):
+            return True, None
     return False, None
 
 
@@ -235,14 +236,18 @@ def _composite_reference_fields(raw: dict, metadata_obj) -> set:
         if not isinstance(raw_value, str):
             continue
         try:
-            uuid.UUID(raw_value)
+            uuid.UUID(raw_value.strip())
         except ValueError:
             continue
         references.add(base_name)
     return references
 
 
-class SourceTypeError(ValueError):
+class _InvalidEntry(ValueError):
+    """Только проверенные локальные ошибки XML-записи допускают пропуск после повторов."""
+
+
+class SourceTypeError(_InvalidEntry):
     """Данные не согласуются с типом поля; пакет нельзя записать или подтвердить."""
 
 
@@ -302,7 +307,7 @@ class DataReader(UserDict):
         # Кэш только для успешно проверенных полей текущего снимка.
         self._checked_snapshot = None
         self._metadata_refreshed_for: set[tuple[str, str]] = set()
-        self._refresh_failed = False
+        self.skipped_objects = set()
         self.full_load_target: str | None = None
         self.skipped_entries = 0
         self.protected_keys: list[dict] = []
@@ -459,16 +464,12 @@ class DataReader(UserDict):
         оказалось (тогда пишем warning): границу взять неоткуда.
         """
         order = date_field + (' desc' if newest else '')
-        params = ["$top=1", "$orderby=" + quote(order, safe="")]
+        params = ["$top=1", "$orderby=" + quote(order, safe=""), '$select=' + quote(date_field, safe='')]
         if extra_filter:
             params.append("$filter=" + quote(extra_filter, safe="':"))
         query = '?' + '&'.join(params)
-        response = requests.get(f"{self.odata_url}/{object_name}{query}", auth=self.odata_auth,
-                                **tls_options(self.verify_ssl),
-                                timeout=resolve_timeout(self.request_timeout))
-        raise_for_status(response, f'read {object_name}{query}')
-
-        entries = (parse_odata(response.text, 'feed', f'read {object_name} date bound',
+        body = self._get_within_limit(f"{self.odata_url}/{object_name}{query}", f'read {object_name}{query}')
+        entries = (parse_odata(body, 'feed', f'read {object_name} date bound',
                                force_list=('entry',)) or {}).get('entry') or []
         if not entries:
             return None
@@ -496,7 +497,8 @@ class DataReader(UserDict):
 
     def read_data_entries(self, object_entries: list, *, required_metadata=()) -> Counter:
         """Разобрать ответ по одному снимку. При необходимости перечитать его из памяти."""
-        self._refresh_failed = False
+        self.skipped_objects.clear()
+        self.failed_objects.clear()
         try:
             for attempt in range(2):
                 self.clear()
@@ -509,15 +511,7 @@ class DataReader(UserDict):
                 except (_ExplicitTypeMismatch, _UnknownMetadata):
                     if attempt:
                         raise
-                    try:
-                        self.metadata.get_metadata(if_snapshot=snapshot)
-                    except Exception as exc:
-                        if isinstance(exc, FullLoadRequestError) or not self._is_cdc or not self.metadata.is_loaded:
-                            raise
-                        self._refresh_failed = True
-                        logger.error('Cannot refresh metadata for CDC message %s (%s); '
-                                     'using the last snapshot', self.exchange_message_no,
-                                     type(exc).__name__)
+                    self.metadata.get_metadata(if_snapshot=snapshot)
                 else:
                     self._response_metadata = snapshot
                     return parsed
@@ -586,7 +580,8 @@ class DataReader(UserDict):
         for object_entry in object_entries:
             category = (object_entry.get('category') or {}) if isinstance(object_entry, dict) else None
             object_full_name = category.get('@term') if isinstance(category, dict) else None
-            if (self._is_cdc or self.full_load_target) and not isinstance(object_full_name, str):
+            if (self._is_cdc or self.full_load_target) and (not isinstance(object_full_name, str)
+                                                            or '_' not in object_full_name):
                 malformed += 1
                 if self.full_load_target:
                     self._protect_failed_entry(None)
@@ -619,18 +614,18 @@ class DataReader(UserDict):
             properties = None
             try:
                 content = object_entry.get('content') or {}
+                if not isinstance(content, dict):
+                    raise _InvalidEntry('invalid entry content')
                 properties = content.get('m:properties')
                 if (self._is_cdc or self.full_load_target) and not isinstance(properties, dict):
-                    raise ValueError('expected m:properties in entry')
+                    raise _InvalidEntry('expected m:properties in entry')
                 properties = properties or {}
                 if object_type in REGISTER_TYPES:
                     self._get_register_records(object_name, properties)
 
                 if object_type in ENTITY_TYPES:
                     self._get_entity_records(object_name, properties)
-            except _UnknownMetadata:
-                raise
-            except Exception as error:
+            except _InvalidEntry as error:
                 strict = not self._is_cdc and not self.full_load_target
                 if isinstance(error, _ExplicitTypeMismatch) and (self._can_refresh_metadata or strict):
                     raise
@@ -639,8 +634,6 @@ class DataReader(UserDict):
                     type_error = type_error or error
                     continue
                 if self.full_load_target:
-                    if not isinstance(error, (ValueError, TypeError, KeyError, AttributeError)):
-                        raise
                     self._protect_failed_entry(properties)
                     meta = self._object_metadata.get(object_name)
                     if object_type in REGISTER_TYPES and meta is not None and meta.object_key:
@@ -675,13 +668,16 @@ class DataReader(UserDict):
                 batch.data = {field: [values[i] for i in keep] for field, values in batch.data.items()}
                 batch.data_length = len(keep)
         if malformed:
+            if self._is_cdc:
+                self.failed_objects['<entry>'] = 'missing or malformed category'
             logger.error('%s: skipped %s malformed Atom entry without a usable category',
-                         self.full_load_target or f'Message {self.exchange_message_no}: CHANGES LOST', malformed)
+                         self.full_load_target or f'Message {self.exchange_message_no}', malformed)
 
         if unsupported:
+            self.skipped_objects.update(unsupported)
             logger.error(
-                "CHANGES LOST: objects of unsupported classes were skipped — %s. The exchange "
-                "message is confirmed as a whole, so 1C will not send them again, and a full load "
+                "SKIP_PENDING: objects of unsupported classes were skipped — %s. After ACK "
+                "1C will not send them again, and a full load "
                 "cannot recover them either: these classes are not readable at all. Remove such "
                 "objects from the exchange plan (supported classes: %s)",
                 ', '.join(f'{name} ({n} entries)' for name, n in unsupported.items()),
@@ -712,6 +708,8 @@ class DataReader(UserDict):
             logger.debug('Value of %s was %r', context or 'field', value)
             return value
         try:
+            if type_name != 'String':
+                value = value.strip()
             if type_name == 'Boolean':
                 normalized = value.lower()
                 if strict and normalized not in ('true', 'false', '1', '0'):
@@ -798,11 +796,13 @@ class DataReader(UserDict):
                 f'{metadata_obj.name}.{field_name}: m:type Edm.{wire_type} conflicts with $metadata Edm.{expected}')
 
     def _get_record_fields(self, properties: dict, object_name: str | None = None) -> dict:
+        if not isinstance(properties, dict):
+            raise _InvalidEntry('expected a row of properties')
         if object_name not in self._object_metadata:
             self._refresh_unknown_metadata()
             if object_name not in self._object_metadata:
                 logger.error(f'Metadata not found for {object_name}')
-                raise ValueError(f'Metadata not found for {object_name}')            
+                raise _InvalidEntry(f'Metadata not found for {object_name}')
         
         metadata_obj = self._object_metadata[object_name]
 
@@ -822,7 +822,7 @@ class DataReader(UserDict):
             # У поля _Type в значении полное имя типа ("StandardODATA.Catalog_Контрагенты");
             # префикс убираем, остаётся имя объекта 1С либо примитив вида Edm.Double.
             if field_name.endswith('_Type') and value is not None:
-                value = value.removeprefix(ODATA_PREFIX)
+                value = value.strip().removeprefix(ODATA_PREFIX)
             raw[field_name] = value
 
         references = _composite_reference_fields(raw, metadata_obj)
@@ -835,8 +835,7 @@ class DataReader(UserDict):
                     self._checked_snapshot = self._object_metadata
                 if (object_name, field_name) not in self._metadata_refreshed_for:
                     self._refresh_unknown_metadata()
-                    if not self._refresh_failed:
-                        self._metadata_refreshed_for.add((object_name, field_name))
+                    self._metadata_refreshed_for.add((object_name, field_name))
                     metadata_obj = self._object_metadata[object_name]
                 if (field_name not in metadata_obj.keys()
                         and (object_name, field_name) not in self._warned_unknown_fields):
@@ -933,9 +932,9 @@ class DataReader(UserDict):
                 fields[field] = self._convert_value(value, metadata_obj.get(field) or 'Guid',
                                                     context=f'{object_name}.{field}', strict=True)
 
-        recorder_type = properties.get('d:' + RECORDER_TYPE_FIELD)
+        _, recorder_type = _scalar_property_value(properties.get('d:' + RECORDER_TYPE_FIELD))
         if isinstance(recorder_type, str):
-            fields[RECORDER_TYPE_FIELD], _ = parse_object_full_name(recorder_type)
+            fields[RECORDER_TYPE_FIELD], _ = parse_object_full_name(recorder_type.strip())
         return fields
 
     def _make_deleted_register_record(self, object_name: str, properties: dict) -> dict | None:
@@ -1029,9 +1028,13 @@ class DataReader(UserDict):
         Результат добавляется в DataObject соответствующего регистра: значения хранятся
         по колонкам в списках, а не как list of dict.
         """
+        strict = self._is_cdc or self.full_load_target
+        meta = self._object_metadata.get(object_name)
+        if meta is None:
+            raise _InvalidEntry(f'Metadata not found for {object_name}')
         if RECORD_SET_FIELD not in properties:
-            if self.full_load_target and self._object_metadata[object_name].object_key:
-                raise ValueError('missing RecordSet')
+            if strict and meta.object_key:
+                raise _InvalidEntry('missing RecordSet')
             # Независимый регистр сведений: одна плоская запись, поля прямо в properties.
             record = self._get_record_fields(properties, object_name)
             self._zero_empty_numerics(object_name, record)
@@ -1041,28 +1044,35 @@ class DataReader(UserDict):
         record_set = properties.get(RECORD_SET_FIELD)
         if (self._is_cdc or self.full_load_target) and record_set is not None and (
                 not isinstance(record_set, dict) or record_set.get('#text')
-                or any(k.startswith('d:') and k != 'd:element' for k in record_set)):
-            raise ValueError('invalid RecordSet: expected a collection of rows')
+                or any(not k.startswith('@') and k != 'd:element' for k in record_set)):
+            raise _InvalidEntry('invalid RecordSet: expected a collection of rows')
         records = (record_set.get('d:element') or []) if isinstance(record_set, dict) else []
 
+        recorder_fields = self._entry_recorder_fields(object_name, properties)
+        if strict and (not meta.object_key or any(recorder_fields.get(f) in (None, '', EMPTY_UUID)
+                                                 for f in meta.object_key)):
+            raise _InvalidEntry('missing recorder or incomplete object key in RecordSet')
         if records:
             # Регистратор лежит на уровне entry и внутри строк набора не повторяется —
             # проставляем его в каждую строку (setdefault: если 1С всё же прислала, не трогаем).
-            recorder_fields = self._entry_recorder_fields(object_name, properties)
-            if self.full_load_target and not any(recorder_fields.get(f) for f in RECORDER_FIELDS):
-                raise ValueError('missing recorder in RecordSet')
             new_records = []
             for record in records:
+                if strict and (not isinstance(record, dict) or not any(k.startswith('d:') for k in record)):
+                    raise _InvalidEntry('empty row in RecordSet')
                 row = self._get_record_fields(record, object_name)
+                if strict and 'LineNumber' in meta.primary_key and not row.get('LineNumber'):
+                    raise _InvalidEntry('missing or empty LineNumber in RecordSet')
                 for field, value in recorder_fields.items():
+                    if strict and field in row and row[field] != value:
+                        raise _InvalidEntry('conflicting recorder in RecordSet')
                     row.setdefault(field, value)
                 self._zero_empty_numerics(object_name, row)
                 new_records.append(row)
         else:
             # Регистраторный регистр с пустым набором — набор записей удалён.
             deleted_record = self._make_deleted_register_record(object_name, properties)
-            if self.full_load_target and deleted_record is None:
-                raise ValueError('missing recorder in empty RecordSet')
+            if strict and deleted_record is None:
+                raise _InvalidEntry('missing recorder in empty RecordSet')
             new_records = [deleted_record] if deleted_record is not None else []
 
         self._add_records(object_name, new_records)
@@ -1108,7 +1118,7 @@ class DataReader(UserDict):
         fields = self._get_record_fields(properties, object_name)
         if ('Ref_Key' in self._object_metadata[object_name].primary_key
                 and fields.get('Ref_Key') in (None, '', EMPTY_UUID)):
-            raise ValueError('missing or empty Ref_Key')
+            raise _InvalidEntry('missing or empty Ref_Key')
         self._add_records(object_name, [fields])
 
         # Строки табличных частей приходят без ссылки на владельца — проставляем Ref_Key документа.
@@ -1121,33 +1131,43 @@ class DataReader(UserDict):
         for table_part_key, table_part in table_parts.items():
             try:
                 self._read_table_part(object_name, ref_key, parent_deleted, table_part_key, table_part)
-            except _UnknownMetadata:
-                raise
-            except (ValueError, TypeError, AttributeError, KeyError) as exc:
-                if not self.full_load_target or (isinstance(exc, SourceTypeError) and self._can_refresh_metadata):
+            except _InvalidEntry as exc:
+                if (not (self.full_load_target or self._is_cdc)
+                        or (isinstance(exc, SourceTypeError) and self._can_refresh_metadata)):
                     raise
                 # Владелец уже принят. Строки части добавляются только после разбора всей группы.
                 self.skipped_entries += 1
                 name = f'{object_name}_{table_part_key}'
                 if name not in self.failed_objects:
-                    self.failed_objects[name] = type(exc).__name__
+                    self.failed_objects[name] = f'{type(exc).__name__}: {exc}'
                     logger.error('Skipping table part %s: %s', name, type(exc).__name__)
 
     def _read_table_part(self, object_name, ref_key, parent_deleted, table_part_key, table_part):
         if (not isinstance(table_part, dict) or table_part.get('#text')
-                or any(k.startswith('d:') and k != 'd:element' for k in table_part)):
-            raise ValueError('invalid table part collection')
+                or any(not k.startswith('@') and k != 'd:element' for k in table_part)):
+            raise _InvalidEntry('invalid table part collection')
         table_part_full_name = table_part.get('@m:type')
         if table_part_full_name:
             table_part_name, _ = parse_object_full_name(table_part_full_name)
         else:
             table_part_name = f'{object_name}_{table_part_key}'
 
+        if self._is_cdc or self.full_load_target:
+            if table_part_name != f'{object_name}_{table_part_key}':
+                raise _InvalidEntry('mismatched table part type')
+            if table_part_name not in self._object_metadata:
+                self._refresh_unknown_metadata()
+                if table_part_name not in self._object_metadata:
+                    raise _InvalidEntry(f'Metadata not found for {table_part_name}')
         table_part_rows = table_part.get('d:element') or []
         if table_part_rows:
             rows = []
             for table_part_row in table_part_rows:
                 row = self._get_record_fields(table_part_row, table_part_name)
+                if ((self._is_cdc or self.full_load_target)
+                        and 'LineNumber' in self._object_metadata[table_part_name].primary_key
+                        and not row.get('LineNumber')):
+                    raise _InvalidEntry('missing or empty LineNumber in table part')
                 row['Ref_Key'] = ref_key
                 row[IS_DELETED_OR_EMPTY_FIELD] = parent_deleted
                 rows.append(row)
