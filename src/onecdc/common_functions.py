@@ -27,6 +27,41 @@ from onecdc.logging_config import get_logger
 ODATA_PREFIX = 'StandardODATA.'
 
 
+def check_verify_ssl(value: bool | str) -> bool | str:
+    """Только явный False отключает проверку; пустая строка в requests тоже отключила бы её."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip() and os.path.isfile(value):
+        return value
+    raise ValueError('verify_ssl must be True, False or the path to an existing CA file')
+
+
+def verify_ssl_from_env() -> bool | str:
+    value = os.environ.get('ONECDC_VERIFY_SSL', '').strip()
+    if value.lower() in ('', '1', 'true', 'yes', 'on'):
+        return True
+    if value.lower() in ('0', 'false', 'no', 'off'):
+        return False
+    try:
+        return check_verify_ssl(value)
+    except ValueError as exc:
+        raise SystemExit('ONECDC_VERIFY_SSL: expected true, false or an existing CA file') from exc
+
+
+def _reject_redirect(response, **kwargs):
+    # response.ok у requests истинен и для 302. Это не подтверждение пакета.
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise requests.HTTPError('OData redirect refused with verify_ssl=False', response=response)
+
+
+def tls_options(verify_ssl: bool | str) -> dict:
+    # Не переносим отключение проверки на другой сервер по Location.
+    if verify_ssl is False:
+        return {'verify': False, 'allow_redirects': False, 'hooks': {'response': _reject_redirect}}
+    return {'verify': verify_ssl}
+
+
 # Размер одного фрагмента при чтении HTTP-ответа (1 МиБ); это не ограничение общего размера
 # ответа — его задаёт MAX_RESPONSE_BYTES. Заодно это точность, с которой срабатывает потолок:
 # счётчик принятых байт проверяется после каждого фрагмента, поэтому лимит может быть перебран

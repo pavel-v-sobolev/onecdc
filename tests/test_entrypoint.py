@@ -47,12 +47,13 @@ def _patch_replicator(monkeypatch, replicator):
 def test_main_maps_environment_to_arguments(monkeypatch):
     _set_env(monkeypatch, ONECDC_MODE="once", ONECDC_ODATA_USER="odata",
              ONECDC_ODATA_PASSWORD="secret", ONECDC_DB_SCHEMA="onecdc",
-             ONECDC_FULL_LOAD_WORKERS="4", ONECDC_AUTOMATIC_FULL_LOAD="false")
+             ONECDC_FULL_LOAD_WORKERS="4", ONECDC_AUTOMATIC_FULL_LOAD="false", ONECDC_VERIFY_SSL="false")
     captured = _patch_replicator(monkeypatch, _FakeReplicator())
 
     entry.main()
 
     assert captured["odata_url"] == "http://x"
+    assert captured["verify_ssl"] is False
     assert captured["odata_auth"] == ("odata", "secret")
     assert captured["exchange_name"] == "E"
     assert captured["queue_guid"] == "Q"

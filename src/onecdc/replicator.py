@@ -33,6 +33,7 @@ from onecdc.full_load_claim import (CLAIM_HEARTBEAT_TTL, HEARTBEAT_FIELD,
                                     OWNER_FIELD, FullLoadClaim)
 from onecdc.name_mapper import NameMapper
 from onecdc.db_writer import DBWriter, save_order_key
+from onecdc.common_functions import check_verify_ssl
 from onecdc.db_logs import (DEFAULT_LOG_RETENTION_DAYS, LOAD_TYPE_CHANGES, LOAD_TYPE_FULL,
                             NODE_HEARTBEAT_FIELD,
                             NODE_KEY_FIELD, NODE_OWNER_FIELD, ReplicatorLog, _check_db_schema,
@@ -673,6 +674,8 @@ class Replicator:
             журнал в `db_schema` и закрывает его в `close()`.
         metadata_refresh_cycles: Через сколько прочитанных пакетов CDC перечитывать $metadata.
             Пустые ответы считаются; `0` отключает только плановое обновление.
+        verify_ssl: Проверять сертификат HTTPS 1С (True), доверять указанному PEM-файлу
+            или отключить проверку (False, небезопасно).
     """
 
     def __init__(self, odata_url: str, odata_auth: tuple[str, str] | None,
@@ -686,7 +689,7 @@ class Replicator:
                  automatic_full_load: bool = True,
                  max_response_bytes: int | None = MAX_RESPONSE_BYTES,
                  tracker: MergeTracker | None = None,
-                 metadata_refresh_cycles: int = 30):
+                 metadata_refresh_cycles: int = 30, *, verify_ssl: bool | str = True):
         # Включаем вывод логов, если приложение не настроило логирование само.
         _ensure_handler()
         # Перехват SIGTERM/SIGINT ставим здесь, а не при запуске цикла: run_forever типовая точка
@@ -725,6 +728,9 @@ class Replicator:
         _warn_if_credentials_go_in_clear(self._odata_url, self._odata_auth)
         # None → таймаут не задан явно: ридеры подставят DEFAULT_REQUEST_TIMEOUT (metadata_reader).
         self._request_timeout = _check_request_timeout(request_timeout)
+        self._verify_ssl = check_verify_ssl(verify_ssl)
+        if self._verify_ssl is False:
+            logger.warning('SSL certificate verification is disabled for OData; server identity is not verified')
         _check_db_connection(self.engine)
 
         # Компоненты создаются сразу и обращаются к БД. MetadataReader пока остаётся пустым:
@@ -740,6 +746,7 @@ class Replicator:
         self.name_mapper = NameMapper(self.engine, self.db_schema)
         self.metadata = MetadataReader(self._odata_url, odata_auth=self._odata_auth,
                                        request_timeout=self._request_timeout,
+                                       verify_ssl=self._verify_ssl,
                                        engine=self.engine, schema=self.db_schema,
                                        temp_schema=self.db_temp_schema,
                                        name_mapper=self.name_mapper)
@@ -785,6 +792,7 @@ class Replicator:
         self.changes = ChangeReader(self._odata_url, self._exchange_name, self._queue_guid,
                                     self.metadata, odata_auth=self._odata_auth,
                                     request_timeout=self._request_timeout,
+                                    verify_ssl=self._verify_ssl,
                                     max_response_bytes=self._max_response_bytes)
         # lease_guard вшивает «объект всё ещё наш» прямо в условие записи снимка. Проверять до
         # записи здесь мало: страница пишется минутами, и проверка успевает устареть — а условие
@@ -1383,6 +1391,7 @@ class Replicator:
 
         reader = DataReader(self._odata_url, self.metadata, odata_auth=self._odata_auth,
                             request_timeout=self._request_timeout,
+                            verify_ssl=self._verify_ssl,
                             max_response_bytes=self._max_response_bytes)
         # Полная выгрузка = базовая версия: ниже любого номера пакета изменений (>=1), и заодно
         # след автора строки для guard'а вставки (см. FULL_LOAD_MESSAGE_NO).

@@ -17,6 +17,7 @@ import sys
 from sqlalchemy import create_engine
 
 from onecdc import Replicator
+from onecdc.common_functions import verify_ssl_from_env
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
 
@@ -30,6 +31,7 @@ engine = create_engine(os.environ['ONECDC_DB_URL'],
 user = os.environ.get('ONECDC_ODATA_USER')
 rep = Replicator(
     odata_url=os.environ['ONECDC_ODATA_URL'],
+    verify_ssl=verify_ssl_from_env(),
     # Нет пользователя — 1С опубликована без авторизации.
     odata_auth=(user, os.environ.get('ONECDC_ODATA_PASSWORD', '')) if user else None,
     # Плана обмена и узла у разовой выгрузки нет: она читает объект прямо из OData. Такой

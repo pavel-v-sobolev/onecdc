@@ -18,6 +18,7 @@ from onecdc.metadata_reader import ENTITY_TYPES, MetadataReader, resolve_timeout
 from onecdc.common_functions import (ODataFormatError, canonical_guid, check_queue_guid, format_bytes, parse_odata,
                                      raise_for_status, read_within_limit)
 from onecdc.logging_config import get_logger
+from onecdc.common_functions import tls_options
 
 logger = get_logger(__name__)
 
@@ -78,6 +79,7 @@ class ChangeReader(DataReader):
         request_timeout: HTTP-таймаут в секундах; `None` — (60, 900) для соединения и чтения.
             Для подтверждения пакета отдельно применяется (30, 30).
         max_response_bytes: Предел размера пакета изменений в байтах; `None` снимает ограничение.
+        verify_ssl: Проверять сертификат 1С (True), указать путь к PEM или отключить проверку (False).
     """
 
     _is_cdc = True
@@ -85,9 +87,9 @@ class ChangeReader(DataReader):
     def __init__(self, odata_url: str, exchange_name: str, queue_guid: str,
                  metadata: MetadataReader, odata_auth: tuple[str, str] | None = None,
                  request_timeout: float | None = None,
-                 max_response_bytes: int | None = MAX_RESPONSE_BYTES):
+                 max_response_bytes: int | None = MAX_RESPONSE_BYTES, *, verify_ssl: bool | str = True):
         super().__init__(odata_url, metadata, odata_auth, request_timeout,
-                         max_response_bytes=max_response_bytes)
+                         max_response_bytes=max_response_bytes, verify_ssl=verify_ssl)
         self.exchange_name = exchange_name
         # Канонизируем здесь, а не только в конструкторе репликатора: ридер создают и напрямую,
         # и тогда guid из формы 1С (верхний регистр) не совпал бы с Ref_Key при сравнении.
@@ -115,7 +117,7 @@ class ChangeReader(DataReader):
         # Потоково и с потолком: пакет формирует 1С, и ограничить его со стороны клиента нечем —
         # $top/$filter она здесь игнорирует. Единственное, что в нашей власти, — не принимать
         # ответ, который нас убьёт (см. read_within_limit и MAX_RESPONSE_BYTES).
-        with requests.post(url, auth=self.odata_auth, stream=True,
+        with requests.post(url, auth=self.odata_auth, stream=True, **tls_options(self.verify_ssl),
                            timeout=resolve_timeout(self.request_timeout)) as response:
             if not response.ok:
                 raise_for_status(response, context)
@@ -196,7 +198,8 @@ class ChangeReader(DataReader):
         HTTP-ошибка передаётся вызывающему; следующий цикл заново читает ReceivedNo.
         """
         url = f"{self.odata_url}/NotifyChangesReceived?DataExchangePoint='{self.odata_url}/ExchangePlan_{self.exchange_name}(guid'{self.queue_guid}')'&MessageNo={self.message_no}"
-        response = requests.post(url, auth=self.odata_auth, timeout=NOTIFY_TIMEOUT)
+        response = requests.post(url, auth=self.odata_auth, timeout=NOTIFY_TIMEOUT,
+                                 **tls_options(self.verify_ssl))
         # Ошибочный HTTP-ответ вызывает HTTPError. При следующей попытке номер пакета
         # определяется заново по ReceivedNo: сервер мог обработать запрос до обрыва ответа.
         raise_for_status(response, f'NotifyChangesReceived (message {self.message_no})')
@@ -206,7 +209,8 @@ class ChangeReader(DataReader):
     def read_nodes(self) -> list[dict]:
         """Вернуть все узлы плана обмена в формате OData, включая ЭтотУзел."""
         url = f"{self.odata_url}/ExchangePlan_{self.exchange_name}?$format=json"
-        response = requests.get(url,auth=self.odata_auth,timeout=resolve_timeout(self.request_timeout))
+        response = requests.get(url, auth=self.odata_auth, timeout=resolve_timeout(self.request_timeout),
+                                **tls_options(self.verify_ssl))
         raise_for_status(response, f'ExchangePlan_{self.exchange_name}')
         payload = response.json()
         nodes = payload.get('value') if isinstance(payload, dict) else None

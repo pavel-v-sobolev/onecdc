@@ -24,7 +24,7 @@ from dbmerge import dbmerge
 
 from onecdc.name_mapper import SCOPE_OBJECT, NameMapper, field_scope
 from onecdc.db_logs import LOAD_TYPE_CHANGES, REPLICATOR_LOG, align_timestamp_columns
-from onecdc.common_functions import (format_bytes, odata_auth_header,
+from onecdc.common_functions import (check_verify_ssl, format_bytes, odata_auth_header, tls_options,
                                      parse_object_full_name, raise_for_status)
 from onecdc.logging_config import get_logger, load_mode, LOAD_MODE_METADATA
 
@@ -293,18 +293,21 @@ class MetadataReader(UserDict):
         schema: Схема реестра в БД; `None` — схема по умолчанию.
         temp_schema: Сохраняется для совместимости; не задаёт схему таблиц при записи реестра.
         name_mapper: Общий `NameMapper`; при `None` создаётся из `engine` и `schema`.
+        verify_ssl: Проверять сертификат 1С (True), указать путь к PEM или отключить проверку (False).
     """
 
     def __init__(self, odata_url:str, odata_auth: tuple[str, str] | None = None,
                  request_timeout: float | None = None,
                  engine: Engine | None = None, schema: str | None = None,
-                 temp_schema: str | None = None, name_mapper: "NameMapper | None" = None):
+                 temp_schema: str | None = None, name_mapper: "NameMapper | None" = None,
+                 *, verify_ssl: bool | str = True):
         super().__init__()
         self.odata_url=odata_url
         # Пара (пользователь, пароль) уходит в requests не кортежем, а своим заголовком:
         # его Basic кодируется в latin-1 и падает на кириллице (см. odata_auth_header).
         self.odata_auth = odata_auth_header(odata_auth)
         self.request_timeout=request_timeout
+        self.verify_ssl = check_verify_ssl(verify_ssl)
         # В конструкторе метаданные НЕ загружаются (без сетевого запроса), чтобы недоступность 1С
         # на старте не роняла процесс. Загрузка — get_metadata(), которая выставляет is_loaded=True.
         self.is_loaded = False
@@ -517,7 +520,7 @@ class MetadataReader(UserDict):
         logger.info('Requesting metadata from 1C ODATA')
         
         url = f'{self.odata_url}/$metadata'
-        response = requests.get(url,auth=self.odata_auth,
+        response = requests.get(url, auth=self.odata_auth, **tls_options(self.verify_ssl),
                                 timeout=resolve_timeout(self.request_timeout))
         raise_for_status(response, '$metadata')
         logger.info('Metadata received (%s)', format_bytes(len(response.content)))

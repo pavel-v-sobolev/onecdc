@@ -28,6 +28,7 @@ from functools import partial
 from sqlalchemy import create_engine
 
 from onecdc import FullLoadCron, Replicator
+from onecdc.common_functions import verify_ssl_from_env
 from dbmerge import request_stop
 
 # Полные выгрузки по расписанию: пример, замените на свои.
@@ -120,6 +121,7 @@ ODATA_USER = os.environ.get("ONECDC_ODATA_USER")
 
 replicator = Replicator(
     odata_url=os.environ["ONECDC_ODATA_URL"],
+    verify_ssl=verify_ssl_from_env(),
     odata_auth=((ODATA_USER, os.environ.get("ONECDC_ODATA_PASSWORD", "")) if ODATA_USER else None),
     exchange_name=os.environ["ONECDC_EXCHANGE_NAME"],
     # Не знаете GUID узла — оставьте пустым: в лог выведется список узлов плана обмена.

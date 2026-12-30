@@ -3,6 +3,12 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Added
+- Для HTTPS-подключений к 1С добавлены `verify_ssl` и `ONECDC_VERIFY_SSL`.
+  По умолчанию проверка включена; можно задать доверенный PEM-файл или отключить проверку.
+
 ## [2.5.0] — 2026-12-28
 
 **Перед обновлением:**

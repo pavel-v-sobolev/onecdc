@@ -19,7 +19,7 @@ import uuid
 
 from onecdc.metadata_reader import (COMPOSITE_GUID_SUFFIX, ENTITY_TYPES, REGISTER_TYPES,
                                     SUPPORTED_TYPES, FullLoadRequestError, MetadataReader, resolve_timeout, type_mapping)
-from onecdc.common_functions import (format_bytes, odata_auth_header,
+from onecdc.common_functions import (check_verify_ssl, format_bytes, odata_auth_header, tls_options,
                                      odata_datetime_value, read_within_limit,
                                      parse_object_full_name, parse_odata, raise_for_status)
 from onecdc.logging_config import get_logger
@@ -268,6 +268,7 @@ class DataReader(UserDict):
         odata_auth: Пара (пользователь, пароль); `None` — без аутентификации.
         request_timeout: HTTP-таймаут в секундах; `None` — (60, 900) для соединения и чтения.
         max_response_bytes: Предел размера ответа с данными в байтах; `None` снимает ограничение.
+        verify_ssl: Проверять сертификат 1С (True), указать путь к PEM или отключить проверку (False).
     """
 
     _is_cdc = False
@@ -275,7 +276,7 @@ class DataReader(UserDict):
     def __init__(self, odata_url: str, metadata: MetadataReader,
                  odata_auth: tuple[str, str] | None = None,
                  request_timeout: float | None = None,
-                 max_response_bytes: int | None = MAX_RESPONSE_BYTES):
+                 max_response_bytes: int | None = MAX_RESPONSE_BYTES, *, verify_ssl: bool | str = True):
         super().__init__()
         self.odata_url = odata_url
         self.metadata = metadata
@@ -286,6 +287,7 @@ class DataReader(UserDict):
         # его Basic кодируется в latin-1 и падает на кириллице (см. odata_auth_header).
         self.odata_auth = odata_auth_header(odata_auth)
         self.request_timeout = request_timeout
+        self.verify_ssl = check_verify_ssl(verify_ssl)
         # {объект: причина} последнего разбора — см. read_data_entries.
         self.failed_objects: dict[str, str] = {}
         # Сколько байт ответа согласны принять; None — без ограничения (см. read_within_limit).
@@ -402,7 +404,7 @@ class DataReader(UserDict):
         stream=True позволяет прекратить чтение при превышении предела, не загружая всё тело.
         Тело ошибочного ответа читается для извлечения диагностического сообщения 1С.
         """
-        with requests.get(url, auth=self.odata_auth, stream=True,
+        with requests.get(url, auth=self.odata_auth, stream=True, **tls_options(self.verify_ssl),
                           timeout=resolve_timeout(self.request_timeout)) as response:
             if not response.ok:
                 raise_for_status(response, context)
@@ -462,6 +464,7 @@ class DataReader(UserDict):
             params.append("$filter=" + quote(extra_filter, safe="':"))
         query = '?' + '&'.join(params)
         response = requests.get(f"{self.odata_url}/{object_name}{query}", auth=self.odata_auth,
+                                **tls_options(self.verify_ssl),
                                 timeout=resolve_timeout(self.request_timeout))
         raise_for_status(response, f'read {object_name}{query}')
 

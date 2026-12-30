@@ -18,6 +18,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 
 from onecdc.change_reader import InvalidExchangeNode
+from onecdc.common_functions import verify_ssl_from_env
 from onecdc.replicator import BACKOFF_FACTOR, DEFAULT_MAX_BACKOFF, Replicator, _log_failure
 from onecdc.db_logs import DEFAULT_LOG_RETENTION_DAYS
 from onecdc.logging_config import _ensure_handler
@@ -75,6 +76,7 @@ def _flag(name: str, default: bool) -> bool:
 def main() -> None:
     odata_user = os.environ.get("ONECDC_ODATA_USER")
     odata_url = _required("ONECDC_ODATA_URL")
+    verify_ssl = verify_ssl_from_env()
     full_load_workers = _number("ONECDC_FULL_LOAD_WORKERS", "2", int)
     # Сколько суток держать журнал загрузок; 0 — хранить всё.
     log_retention_days = _number("ONECDC_LOG_RETENTION_DAYS", str(DEFAULT_LOG_RETENTION_DAYS),
@@ -102,6 +104,7 @@ def main() -> None:
     def build():
         return Replicator(
             odata_url=odata_url,
+            verify_ssl=verify_ssl,
             odata_auth=(odata_user, os.environ.get("ONECDC_ODATA_PASSWORD", "")) if odata_user else None,
             exchange_name=_required("ONECDC_EXCHANGE_NAME"),
             # Без узла обмена работать нельзя, но KeyError тут ничего не подскажет: пустое значение
